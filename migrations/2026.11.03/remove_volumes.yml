@@ -1,0 +1,13 @@
+# Volumi da togliere dagli impianti all'apply di questa release (Redmine #798).
+# Stesso volume della 2026.11.01: dove quella si era fermata, ci si riprova.
+#
+# Sul gruppo di prova la 2026.11.01 non l'aveva tolto: su un impianto lo nominava
+# un file in conf/.deleted (un vecchio cestino: il controller 1.9.5 salta le
+# cartelle nascoste, #795), sull'altro una copia della VPN in conf/scripts, tolta
+# a mano. Dove il volume non c'e' piu' non succede niente.
+#
+# Si toglie solo il collegamento dentro il container di OpenHAB: la cartella
+# /etc/openvpn dell'host e la VPN (openvpn@ sull'host) non si toccano.
+# controller_min "1.9.5".
+openhab:
+  - /etc/openvpn:/etc/openvpn

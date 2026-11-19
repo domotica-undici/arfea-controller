@@ -28,6 +28,14 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
+# Firma accanto al tarball, habapp-<ver>.tar.xz.minisig (Redmine #772): stesse
+# regole di build-update-tarball.sh (ARFEA_OTA_KEY, ARFEA_OTA_PROVA).
+# shellcheck source=script/ota-firma.sh
+source "$SCRIPT_DIR/ota-firma.sh"
+KEYS_DIR="$REPO_DIR/arfea-controller/app/keys"
+ota_keys_check "$KEYS_DIR" || exit 1
+ota_need_minisign || exit 1
+[[ -f "$OTA_KEY" ]] || { echo "ERRORE: chiave privata $OTA_KEY non trovata (ARFEA_OTA_KEY)" >&2; exit 1; }
 
 # shellcheck source=script/habapp-subset.sh
 source "$SCRIPT_DIR/habapp-subset.sh"
@@ -73,6 +81,10 @@ rm -rf "$STAGING_DIR"
 TARBALL_PATH="$OUTPUT_DIR/$TARBALL_NAME"
 TARBALL_SIZE=$(du -h "$TARBALL_PATH" | cut -f1)
 SHA256=$(sha256sum "$TARBALL_PATH" | cut -d' ' -f1)
+rm -f "$TARBALL_PATH.minisig"
+ota_sign "$TARBALL_PATH" arfea-habapp "$HABAPP_VER"
+out=$(ota_verify "$TARBALL_PATH" arfea-habapp "$HABAPP_VER" "$KEYS_DIR") \
+  && echo "  $out" || echo "ATTENZIONE: $out" >&2
 
 echo "Tarball creato: $TARBALL_PATH ($TARBALL_SIZE)"
 echo "  regole:    [${HABAPP_RULE_DIRS[*]}] + base [${HABAPP_RULE_FILES[*]}]"

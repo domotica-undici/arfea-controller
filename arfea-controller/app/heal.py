@@ -814,7 +814,7 @@ class OpenHABWatch:
             script.write_text(_FFMPEG_SCRIPT)
             script.chmod(0o755)
             try:
-                os.chown(script, 9001, 9001)
+                os.chown(script, 0, 0)   # gira da root: di root (Redmine #773)
             except OSError:
                 pass
         if shutil.disk_usage(data).free < 1024 * 1024 * 1024:

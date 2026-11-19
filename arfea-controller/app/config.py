@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Optional
 
 import yaml
 
@@ -38,6 +39,43 @@ _PLACEHOLDER_HOST = "your-server.example.com"
 def is_placeholder_url(url: str) -> bool:
     """True per un URL col segnaposto dell'export pubblico: vale come vuoto."""
     return _PLACEHOLDER_HOST in url.lower()
+
+
+def is_placeholder_key(key: str) -> bool:
+    """True per una chiave API vuota o col segnaposto del template
+    (``CAMBIARE-CON-CHIAVE-UNICA``, ``YOUR-...``): vale come mancante."""
+    k = (key or "").strip()
+    return not k or k.upper().startswith(("CAMBIARE", "YOUR-", "YOUR_", "CHANGE"))
+
+
+# Device dell'host che si possono mappare in un container dalla Web UI o
+# dall'API (Redmine #767): porte seriali (anche coi nomi udev che usano setup e
+# template: ttyTHREAD, zwave, zigbee, rs485) e il tun di otbr. Mai dischi,
+# memoria, console o altro: un device a caso dentro un container e' l'host.
+_DEVICE_HOST_OK = re.compile(
+    r"^/dev/(serial/by-(id|path)/[^/]+|tty[A-Za-z0-9_.-]*|net/tun"
+    r"|(zwave|zigbee|rs485|modbus|thread)[0-9]*)$"
+)
+_DEVICE_CONTAINER_OK = re.compile(r"^/dev/[A-Za-z0-9_.+-]+(/[A-Za-z0-9_.+-]+)*$")
+
+
+def validate_device_mapping(entry: str) -> str:
+    """Controlla un mapping ``host[:container[:permessi]]`` e lo ritorna pulito.
+    Solleva ValueError se il device dell'host non e' fra quelli ammessi."""
+    parts = entry.strip().split(":")
+    if not 1 <= len(parts) <= 3 or ".." in entry:
+        raise ValueError(f"Mapping non valido: {entry!r}")
+    host = parts[0]
+    if not _DEVICE_HOST_OK.match(host):
+        raise ValueError(
+            f"Device non ammesso: {host!r}. Si mappano solo porte seriali "
+            "(/dev/serial/by-id/..., /dev/tty...) e /dev/net/tun"
+        )
+    if len(parts) >= 2 and parts[1] and not _DEVICE_CONTAINER_OK.match(parts[1]):
+        raise ValueError(f"Nome nel container non valido: {parts[1]!r}")
+    if len(parts) == 3 and not re.fullmatch(r"[rwm]{1,3}", parts[2]):
+        raise ValueError(f"Permessi non validi: {parts[2]!r} (solo r, w, m)")
+    return entry.strip()
 
 
 class ConfigManager:
@@ -171,12 +209,49 @@ class ConfigManager:
         svc = self.config.services.get(name)
         if svc is None:
             raise KeyError(f"Service '{name}' not found in configuration")
-        cleaned = [d.strip() for d in devices if d and d.strip()]
+        # Solo porte seriali e /dev/net/tun (Redmine #767). Vale per quello che
+        # arriva dall'API: i device gia' in arfea.yml non si toccano.
+        cleaned = [validate_device_mapping(d) for d in devices if d and d.strip()]
         if svc.devices != cleaned:
             svc.devices = cleaned
             self._save()
             logger.info("Device di '%s' aggiornati in arfea.yml: %s", name, cleaned)
         return cleaned
+
+    def set_service_lan_access(self, name: str, value: Optional[bool]) -> Optional[bool]:
+        """Eccezione per servizio: interfaccia aperta in LAN (true), solo VPN
+        (false), oppure il default (None: la chiave sparisce da arfea.yml).
+        Redmine #769, vedi lan_guard.py."""
+        svc = self.config.services.get(name)
+        if svc is None:
+            raise KeyError(f"Service '{name}' not found in configuration")
+        if svc.lan_access is not value:
+            svc.lan_access = value
+            self._save()
+            logger.info("lan_access di '%s' in arfea.yml: %s", name,
+                        "default" if value is None else value)
+        return svc.lan_access
+
+    def remove_service_volume(self, name: str, volume: str) -> bool:
+        """Toglie un volume da un servizio in arfea.yml (lo dichiara una release,
+        migrations/<versione>/remove_volumes.yml, Redmine #773). True se c'era."""
+        svc = self.config.services.get(name)
+        if svc is None or volume not in svc.volumes:
+            return False
+        svc.volumes = [v for v in svc.volumes if v != volume]
+        self._save()
+        logger.warning("Volume %s tolto da '%s' in arfea.yml (release)", volume, name)
+        return True
+
+    def remove_service(self, name: str) -> bool:
+        """Toglie un servizio da arfea.yml (lo dichiara una release,
+        migrations/<versione>/remove_services.yml: samba, 2026.11.02). True se c'era."""
+        if name not in self.config.services:
+            return False
+        del self.config.services[name]
+        self._save()
+        logger.warning("Servizio '%s' tolto da arfea.yml (release)", name)
+        return True
 
     def ensure_release_schema(self) -> bool:
         """Auto-migrazione dei canali OTA in un arfea.yml che ne è sprovvisto.
@@ -219,6 +294,31 @@ class ConfigManager:
             self._save()
         return changed
 
+    def ensure_api_keys(self) -> list[str]:
+        """Genera le chiavi API mancanti, vuote o col segnaposto del template.
+
+        Dal 1.9.0 la chiave serve a ogni connessione (Redmine #765): con la
+        chiave vuota prima entrava tutta la LAN, ora non entrerebbe nessuno.
+        ``openhab_api_key`` e' la chiave limitata delle regole JS di OpenHAB
+        (#766). Una chiave scelta a mano non si cambia: arfea-manager e i
+        tecnici la leggono da arfea.yml. Ritorna i nomi delle chiavi generate."""
+        import secrets
+
+        ctrl = self.config.controller
+        made: list[str] = []
+        for field in ("api_key", "openhab_api_key"):
+            if is_placeholder_key(getattr(ctrl, field)):
+                setattr(ctrl, field, secrets.token_hex(16))
+                made.append(field)
+        if ctrl.api_key == ctrl.openhab_api_key:
+            # Mai la stessa: la chiave di OpenHAB aprirebbe tutta l'API.
+            ctrl.openhab_api_key = secrets.token_hex(16)
+            made.append("openhab_api_key")
+        if made:
+            self._save()
+            logger.warning("Chiavi API generate in arfea.yml: %s", ", ".join(sorted(set(made))))
+        return made
+
     def set_habapp_functions(self, functions: list[str]) -> None:
         """Persiste le funzioni HABApp attive. La validazione dei nomi sta in
         habapp_manager, che e' l'unico a sapere quali esistono."""
@@ -240,12 +340,24 @@ class ConfigManager:
 
         Modifica l'oggetto sul posto: BackupManager ne tiene il riferimento, e cosi'
         il backup successivo usa i valori nuovi senza riavviare il controller. Un
-        link di condivisione Nextcloud diventa l'indirizzo WebDAV (#203)."""
+        link di condivisione Nextcloud diventa l'indirizzo WebDAV (#203).
+
+        Se cambia l'host del WebDAV la password va rimandata (Redmine #767):
+        altrimenti chi ha l'API manda la password attuale a un server suo."""
+        from urllib.parse import urlparse
+
         if "webdav_url" in data:
             url = webdav_upload_url(data["webdav_url"].strip()).rstrip("/")
             if url and not url.lower().startswith(("http://", "https://")):
                 raise ValueError("L'URL WebDAV deve cominciare con http:// o https://")
             data["webdav_url"] = url
+            old_host = (urlparse(self.config.backup.webdav_url or "").hostname or "").lower()
+            new_host = (urlparse(url).hostname or "").lower()
+            if (url and new_host != old_host and not data.get("webdav_password")
+                    and self.config.backup.webdav_password):
+                raise ValueError(
+                    "Hai cambiato il server WebDAV: inserisci di nuovo la password"
+                )
         if "webdav_user" in data:
             data["webdav_user"] = data["webdav_user"].strip()
         backup = self.config.backup

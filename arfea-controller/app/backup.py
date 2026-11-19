@@ -6,12 +6,14 @@ import os
 import shutil
 import tarfile
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 
+from . import backup_crypto
 from .models import BackupConfig, BackupState, BackupStatus
 
 if TYPE_CHECKING:
@@ -58,7 +60,10 @@ _EXCLUDE_GLOBS = (
     "deasy/zulu*.tar.gz",
 )
 
-_BACKUP_GLOB = "arfea-backup-*.tar.gz"
+# Dal 1.9.x i backup sono cifrati (.tar.gz.age, Redmine #771); quelli in chiaro
+# fatti prima restano riconosciuti: l'ultimo si ripristina anche se e' in chiaro,
+# e il primo backup cifrato lo toglie (sulla centralina resta solo l'ultimo).
+_BACKUP_GLOBS = ("arfea-backup-*.tar.gz", "arfea-backup-*.tar.gz" + backup_crypto.SUFFIX)
 _MB = 1024 * 1024
 # Margine oltre la stima dell'archivio: il resto dell'impianto deve poter scrivere.
 _SPACE_MARGIN = 200 * _MB
@@ -104,6 +109,108 @@ class _DeadlineFile:
             if not chunk:
                 return
             yield chunk
+
+
+# Cartella del data path che il ripristino non tocca mai (Redmine #767): codice
+# del controller, arfea.yml con le chiavi, backup. Restano quelli di adesso.
+_KEEP_ON_RESTORE = "arfea-controller"
+
+
+def _restore_filter(data_path: Path, counts: dict[str, int] | None = None):
+    """Filtro per estrarre un backup in ``data_path`` (Redmine #767).
+
+    - Percorsi assoluti, con ``..`` o che escono dalla cartella (anche passando
+      da un link creato prima nello stesso archivio): errore, il ripristino si
+      ferma. Un archivio fatto dal controller non li ha mai.
+    - Link simbolici o fisici che puntano fuori e file speciali (device, fifo):
+      si saltano. Un link assoluto verso il sistema (es. un fuso orario) puo'
+      esserci in un backup buono; non crearlo non fa danni.
+    - Le voci di _KEEP_ON_RESTORE si saltano: restano quelle di adesso.
+    - Proprietario e permessi si tengono (i file di OpenHAB restano di
+      9001:9001); si tolgono solo setuid e setgid. Il filtro "data" di Python
+      invece da' tutto a root.
+
+    ``counts`` raccoglie quante voci si saltano e perche'."""
+    dest = os.path.realpath(str(data_path))
+    counts = counts if counts is not None else {}
+
+    def inside(path: str) -> bool:
+        return os.path.commonpath([dest, path]) == dest
+
+    def skip(reason: str) -> None:
+        counts[reason] = counts.get(reason, 0) + 1
+        return None
+
+    def _filter(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo | None:
+        name = member.name
+        parts = [p for p in name.split("/") if p not in ("", ".")]
+        if name.startswith("/"):
+            raise tarfile.AbsolutePathError(member)
+        if ".." in parts:
+            raise tarfile.OutsideDestinationError(member, name)
+        if not parts:
+            return member          # la radice dell'archivio stessa
+        if parts[0] == _KEEP_ON_RESTORE:
+            return skip("config del controller")
+        target = os.path.realpath(os.path.join(dest, *parts))
+        if not inside(target):
+            raise tarfile.OutsideDestinationError(member, target)
+        if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+            return skip("file speciali")
+        if member.issym():
+            link = member.linkname
+            link_path = link if os.path.isabs(link) else os.path.join(os.path.dirname(target), link)
+            if not inside(os.path.realpath(link_path)):
+                return skip("link verso fuori")
+        if member.islnk():
+            lparts = [p for p in member.linkname.split("/") if p not in ("", ".")]
+            if (member.linkname.startswith("/") or ".." in lparts or not lparts
+                    or lparts[0] == _KEEP_ON_RESTORE
+                    or not inside(os.path.realpath(os.path.join(dest, *lparts)))):
+                return skip("link verso fuori")
+        if member.mode is not None and member.mode & 0o6000:
+            member = member.replace(mode=member.mode & ~0o6000, deep=False)
+        return member
+
+    return _filter
+
+
+@contextmanager
+def _open_backup(archive_path: Path, data_path: Path):
+    """Il tar di un backup, in lettura sequenziale (Redmine #771).
+
+    Un ``.tar.gz.age`` passa da ``age -d`` con la chiave della centralina, in
+    streaming: il tar in chiaro non tocca il disco. age controlla ogni blocco e,
+    alla fine, che l'archivio non sia stato tagliato: per questo si legge fino in
+    fondo e si guarda il suo codice d'uscita. Un archivio cambiato si ferma gia'
+    al controllo, prima di fermare l'impianto. I backup in chiaro fatti prima
+    (``.tar.gz``) si aprono come sempre."""
+    if not archive_path.name.endswith(backup_crypto.SUFFIX):
+        with tarfile.open(str(archive_path), "r:gz") as tar:
+            yield tar
+        return
+    proc = backup_crypto.decrypt_from(archive_path, backup_crypto.plant_key_path(data_path))
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
+            yield tar
+        while proc.stdout.read(65536):      # i blocchi finali del tar e la fine di age
+            pass
+        backup_crypto.finish(proc, "decifratura")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        # Un archivio cambiato o tagliato lo scopre age: il suo messaggio dice
+        # il motivo vero, quello di tarfile solo «not a gzip file».
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        err = backup_crypto.error_text(proc)
+        if proc.returncode and proc.returncode > 0 and err:
+            raise backup_crypto.BackupCryptoError(
+                f"archivio rifiutato da age (cambiato o rovinato?): {err}") from exc
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _excluded(rel: str, extra: tuple[str, ...] = ()) -> bool:
@@ -179,7 +286,16 @@ class BackupManager:
     @staticmethod
     def _local_backups(backup_dir: Path) -> list[Path]:
         """Backup locali, dal piu' vecchio al piu' nuovo."""
-        return sorted(backup_dir.glob(_BACKUP_GLOB), key=lambda f: f.stat().st_mtime)
+        if not backup_dir.is_dir():
+            return []
+        found = {f for g in _BACKUP_GLOBS for f in backup_dir.glob(g) if f.is_file()}
+        return sorted(found, key=lambda f: f.stat().st_mtime)
+
+    @classmethod
+    def latest_local(cls, backup_dir: Path) -> Path | None:
+        """L'ultimo backup sulla centralina: l'unico che si ripristina (#767)."""
+        found = cls._local_backups(backup_dir)
+        return found[-1] if found else None
 
     def _make_room(self, backup_dir: Path, needed: int) -> int:
         """Toglie i backup locali vecchi finche' c'e' spazio per quello nuovo.
@@ -233,8 +349,23 @@ class BackupManager:
         exclude_set.add(str(backup_dir))
         extra = self._run_excludes(data_path, backup_dir)
 
+        # Destinatari della cifratura PRIMA di fermare qualcosa (Redmine #771): senza
+        # age o senza chiave aziendale il backup non si fa, e l'impianto resta su.
+        try:
+            age_recipients = backup_crypto.recipients(data_path)
+        except backup_crypto.BackupCryptoError as exc:
+            logger.error("Backup: %s", exc)
+            self.status = BackupStatus(
+                state=BackupState.FAILED,
+                message=f"Backup non fatto: {exc}",
+                started_at=self.status.started_at,
+                completed_at=datetime.now(),
+            )
+            return self.status
+
         # Spazio PRIMA di fermare qualunque cosa: senza, l'impianto si spegneva per
-        # riempire il disco a meta' archivio (Redmine #201).
+        # riempire il disco a meta' archivio (Redmine #201). L'archivio cifrato
+        # pesa quanto il tar.gz (pochi byte in piu' per blocco): stessa stima.
         try:
             needed = self._estimate_size(data_path, exclude_set, extra) + _SPACE_MARGIN
             self._make_room(backup_dir, needed)
@@ -254,8 +385,9 @@ class BackupManager:
         uuid_file = data_path / "openhab" / "userdata" / "uuid"
         uuid_str = uuid_file.read_text().strip() if uuid_file.exists() else "unknown"
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-        filename = f"arfea-backup-{timestamp}-{uuid_str}.tar.gz"
+        filename = f"arfea-backup-{timestamp}-{uuid_str}.tar.gz{backup_crypto.SUFFIX}"
         archive_path = backup_dir / filename
+        encryptor = None
 
         # Record running services before stopping
         previously_running = self.docker.get_running_services()
@@ -265,18 +397,24 @@ class BackupManager:
             # Stop all containers except ourselves
             self.docker.stop_all()
 
-            # Create tar archive (streaming to disk)
+            # Archivio cifrato: il tar.gz va dritto in age, che scrive il file
+            # .age. Il tar in chiaro non tocca mai il disco (Redmine #771).
             self.status.state = BackupState.CREATING_ARCHIVE
-            self.status.message = "Creazione archivio backup..."
+            self.status.message = "Creazione archivio backup (cifrato)..."
             logger.info("Creating backup archive: %s", archive_path)
 
-            with tarfile.open(str(archive_path), "w:gz") as tar:
+            encryptor = backup_crypto.encrypt_to(archive_path, age_recipients)
+            with tarfile.open(fileobj=encryptor.stdin, mode="w|gz") as tar:
                 for item in data_path.iterdir():
                     item_path = str(item)
                     if any(item_path.startswith(ex) for ex in exclude_set):
                         logger.debug("Excluding %s", item_path)
                         continue
                     tar.add(item_path, arcname=item.name, filter=_tar_filter(extra))
+            encryptor.stdin.close()
+            backup_crypto.finish(encryptor, "cifratura")
+            encryptor = None
+            os.chmod(archive_path, 0o600)
 
             size_mb = archive_path.stat().st_size / 1024 / 1024
             logger.info("Archive created: %s (%.1f MB)", archive_path, size_mb)
@@ -326,6 +464,13 @@ class BackupManager:
                 logger.info("Backup completed successfully")
 
         except Exception as exc:
+            if encryptor is not None:
+                if encryptor.poll() is None:
+                    encryptor.kill()
+                encryptor.wait()
+                why = backup_crypto.error_text(encryptor)
+                if why and isinstance(exc, (BrokenPipeError, OSError)):
+                    exc = backup_crypto.BackupCryptoError(why)   # es. disco pieno: lo dice age
             logger.error("Backup failed: %s", exc)
             # Un archivio a meta' (disco pieno, errore di lettura) e' solo spazio perso.
             if archive_path.exists() and self.status.state == BackupState.CREATING_ARCHIVE:
@@ -353,45 +498,59 @@ class BackupManager:
     # Restore
     # ------------------------------------------------------------------
 
-    def run_restore(self, backup_name: str) -> BackupStatus:
+    def run_restore(self) -> BackupStatus:
+        """Ripristina l'ULTIMO backup della centralina (Redmine #767).
+
+        Niente nome scelto da fuori e niente download dal WebDAV (la
+        condivisione e' in solo caricamento). L'archivio si controlla tutto
+        prima di fermare qualcosa, e la cartella ``arfea-controller/`` (codice,
+        arfea.yml con le chiavi, backup) resta quella di adesso: un arfea.yml
+        vecchio riporterebbe chiavi, servizi e immagini di allora."""
         if self.status.state not in (BackupState.IDLE, BackupState.COMPLETED, BackupState.FAILED):
             return self.status
 
         self.status = BackupStatus(
             state=BackupState.STOPPING_CONTAINERS,
-            message="Arresto container per ripristino...",
+            message="Controllo dell'archivio...",
             started_at=datetime.now(),
         )
 
         data_path = Path(self.docker.cfg.config.controller.data_path)
         backup_dir = data_path / "arfea-controller" / "backups"
-        archive_path = backup_dir / backup_name
+        archive_path = self.latest_local(backup_dir)
+        stopped = False
 
         try:
-            # Download from WebDAV if not present locally
-            if not archive_path.exists() and self.config.webdav_url:
-                self.status.message = "Download backup dal cloud..."
-                self._download_webdav(backup_name, archive_path)
+            if archive_path is None:
+                raise FileNotFoundError("nessun backup sulla centralina")
+            backup_name = archive_path.name
 
-            if not archive_path.exists():
-                raise FileNotFoundError(f"Backup file not found: {backup_name}")
+            # Tutto l'archivio controllato PRIMA di fermare l'impianto: una voce
+            # pericolosa a meta' estrazione lascerebbe un ripristino a meta'.
+            skipped = self._check_archive(archive_path, data_path)
 
-            previously_running = self.docker.get_running_services()
+            self.status.message = "Arresto container per ripristino..."
+            stopped = True
             self.docker.stop_all()
 
-            # Extract archive
             self.status.state = BackupState.CREATING_ARCHIVE
             self.status.message = "Ripristino da archivio..."
-            logger.info("Restoring from: %s", archive_path)
+            logger.info("Ripristino da %s", archive_path)
 
-            with tarfile.open(str(archive_path), "r:gz") as tar:
-                tar.extractall(path=str(data_path))
+            with _open_backup(archive_path, data_path) as tar:
+                tar.extractall(path=str(data_path), filter=_restore_filter(data_path))
+            if skipped.get("config del controller"):
+                logger.warning(
+                    "Ripristino: %s/ non ripristinata, restano config, chiavi, codice e "
+                    "backup di adesso (%d voci saltate)", _KEEP_ON_RESTORE,
+                    skipped["config del controller"])
+            for reason in ("link verso fuori", "file speciali"):
+                if skipped.get(reason):
+                    logger.warning("Ripristino: saltate %d voci (%s)", skipped[reason], reason)
 
-            # Restart all enabled services
             self.status.state = BackupState.RESTARTING_CONTAINERS
             self.status.message = "Riavvio container..."
-            # Reload config (may have changed after restore)
-            self.docker.cfg.load()
+            stopped = False
             self.docker.start_all_enabled()
 
             self.status = BackupStatus(
@@ -400,16 +559,22 @@ class BackupManager:
                 started_at=self.status.started_at,
                 completed_at=datetime.now(),
             )
-            logger.info("Restore completed successfully")
+            logger.info("Ripristino completato da %s", backup_name)
 
         except Exception as exc:
-            logger.error("Restore failed: %s", exc)
+            logger.error("Ripristino fallito: %s", exc)
             self.status = BackupStatus(
                 state=BackupState.FAILED,
                 message=f"Ripristino fallito: {exc}",
                 started_at=self.status.started_at,
                 completed_at=datetime.now(),
             )
+            # L'impianto non resta spento per un ripristino andato male.
+            if stopped:
+                try:
+                    self.docker.start_all_enabled()
+                except Exception:
+                    logger.error("Ripristino: non riesco a far ripartire i servizi")
 
         return self.status
 
@@ -439,22 +604,24 @@ class BackupManager:
             response.status_code, size_mb, elapsed, size_mb / elapsed,
         )
 
-    def _download_webdav(self, remote_name: str, local_path: Path) -> None:
-        url = f"{self.config.webdav_url}/{remote_name}"
-        auth = (self.config.webdav_user, self.config.webdav_password)
-
-        logger.info("Downloading from %s", url)
-        with httpx.Client(timeout=UPLOAD_TIMEOUT) as client:
-            with client.stream("GET", url, auth=auth) as response:
-                response.raise_for_status()
-                with open(local_path, "wb") as f:
-                    for chunk in response.iter_bytes(chunk_size=65536):
-                        f.write(chunk)
-        logger.info("Download completed")
+    # Il download dal WebDAV per il ripristino e' stato tolto nel 1.9.0 (Redmine
+    # #767): la condivisione di default e' in solo caricamento, e un ripristino
+    # deve partire solo dall'ultimo backup fatto da questa centralina.
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_archive(archive_path: Path, data_path: Path) -> dict[str, int]:
+        """Passa tutte le voci dal filtro del ripristino senza estrarre niente.
+        Solleva se una voce e' pericolosa; ritorna quante se ne saltano e perche'."""
+        counts: dict[str, int] = {}
+        flt = _restore_filter(data_path, counts)
+        with _open_backup(archive_path, data_path) as tar:
+            for member in tar:
+                flt(member, str(data_path))
+        return counts
 
     def _restart_services(self, service_names: list[str]) -> None:
         """Restart all previously-running services in dependency order.

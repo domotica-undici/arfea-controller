@@ -72,6 +72,15 @@ FU=/boot/overlay-user/$F.dtbo
 FC=/boot/dtb/amlogic/overlay/$F.dtbo
 log() { echo "   $*"; }
 esito() { echo "ESITO|$1|$2"; exit 0; }
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando).
+# Dal 1.9.0 il controller la vuole anche da 127.0.0.1 (Redmine #765); uno piu'
+# vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
 envval() { grep -E "^$1=" "$ENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'; }
 inlist() { envval "$1" | tr ' ' '\n' | grep -qxF "$2"; }
 
@@ -147,13 +156,13 @@ missing=${missing# }
 
 busy() {
   for p in system/update/status system/releases/status backup/status; do
-    curl -s -m 5 "http://127.0.0.1:8888/api/$p" </dev/null; echo
+    curl -K <(ctrl_auth) -s -m 5 "http://127.0.0.1:8888/api/$p" </dev/null; echo
   done | grep -oE '"state" *: *"(downloading|installing|rebuilding|starting|backup|awaiting_decision|migrating_pre|pulling|recreating|waiting_healthy|migrating_post|stopping_containers|creating_archive|uploading|restarting_containers)"' | head -1
 }
 recreate() {  # i servizi di $missing, dal controller; 1 se uno non riesce
   local s r rc=0
   for s in $missing; do
-    r=$(curl -s -m 300 -X POST "http://127.0.0.1:8888/api/services/$s/recreate" </dev/null)
+    r=$(curl -K <(ctrl_auth) -s -m 300 -X POST "http://127.0.0.1:8888/api/services/$s/recreate" </dev/null)
     log "ricreo $s dal controller: ${r:-nessuna risposta}"
     grep -qE '"success" *: *true' <<<"$r" || rc=1
   done

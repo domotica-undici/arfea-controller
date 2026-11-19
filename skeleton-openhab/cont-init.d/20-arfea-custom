@@ -32,9 +32,26 @@ fi
 # Attiva solo se il controller ha scritto linphone.env con ENABLED=1.
 LINPHONE_ENV="/openhab/conf/scripts/linphone.env"
 LINPHONE_CALL="/openhab/conf/scripts/linphone_call.sh"
+
+# Un valore di linphone.env, letto SENZA eseguire il file (Redmine #773): sta in
+# conf/, che l'utente openhab puo' riscrivere, e questo script gira da root.
+# Il controller scrive i valori fra apici ('testo', con '\'' per l'apice).
+linphone_val() {
+    local line v
+    line=$(grep -m1 "^$1=" "$LINPHONE_ENV" 2>/dev/null) || return 0
+    v=${line#*=}
+    if [ "${v:0:1}" = "'" ] && [ "${v: -1}" = "'" ] && [ ${#v} -ge 2 ]; then
+        v=${v:1:${#v}-2}
+        v=${v//"'\\''"/"'"}
+    fi
+    printf '%s' "$v"
+}
+
 if [ -f "$LINPHONE_ENV" ]; then
-    # shellcheck disable=SC1090
-    . "$LINPHONE_ENV"
+    ENABLED=$(linphone_val ENABLED)
+    SIP_HOST=$(linphone_val SIP_HOST)
+    SIP_USER=$(linphone_val SIP_USER)
+    SIP_PASS=$(linphone_val SIP_PASS)
     if [ "${ENABLED:-0}" = "1" ]; then
         echo "linphone abilitato: setup in corso"
         if ! command -v linphonecsh >/dev/null; then

@@ -38,16 +38,6 @@ slots:
               icon: f7:house_fill
               iconColor: "=items.arfea_openhab_state.state == 'running' ? 'green' : 'red'"
 
-          # Samba
-          - component: oh-list-item
-            config:
-              title: Samba
-              subtitle: "=items.arfea_samba_state.state"
-              badge: "=items.arfea_samba_state.state"
-              badgeColor: "=items.arfea_samba_state.state == 'running' ? 'green' : 'red'"
-              icon: f7:folder_fill
-              iconColor: "=items.arfea_samba_state.state == 'running' ? 'green' : 'red'"
-
           # HABApp
           - component: oh-list-item
             config:

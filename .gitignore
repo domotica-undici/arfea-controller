@@ -2,3 +2,8 @@ arfea-controller.tar.xz
 ota/habapp-*.tar.xz
 __pycache__/
 *.pyc
+# Firme OTA (Redmine #772): si rifanno a ogni build e pubblicazione
+ota/*.minisig
+arfea-controller.tar.xz.minisig
+# Mai chiavi private nel repo: in app/keys solo .pub
+arfea-controller/app/keys/*.key

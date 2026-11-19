@@ -11,6 +11,14 @@
 # ssh a ognuna, con le stesse opzioni; una centralina che non risponde non ferma le altre.
 #   ./script/pulizia-post-migrazione.sh --centralina <alias> --centralina <alias> [--apply] [...]
 #
+# A fine aggiornamento di versione lo lancia il controller (dal 1.8.27, Redmine #542),
+# nell'unita' transitoria arfea-pulizia (journalctl -u arfea-pulizia):
+#   bash pulizia-post-migrazione.sh --apply --dopo-aggiornamento
+# Aspetta fino a 30 minuti che OpenHAB sia sano e che non ci siano backup o
+# aggiornamenti in corso, poi fa solo la manutenzione: niente backup pre-migrazione
+# (la strada per tornare indietro dalla migrazione), execpipe e repository NodeSource,
+# che restano alla pulizia a mano. Non si combina con --nativo, --pacchetti, --undici-nativo.
+#
 # Toglie:
 #   - i backup pre-migrazione /opt/docker_store-backup-*.tar.gz;
 #   - con OpenHAB sano, le copie tar dell'userdata che l'immagine OpenHAB scrive in
@@ -23,7 +31,7 @@
 #   - la vecchia "execpipe" (/opt/mypipe: esegue da root quello che ci si scrive)
 #     se nessun container la monta piu';
 #   - cache apt, journal oltre 200 MB (e un tetto fisso di 200 MB, se nessuno ne
-#     ha messo uno), log ruotati;
+#     ha messo uno), log ruotati (non la storia di apt e dpkg);
 #   - il repository apt di NodeSource quando nodejs non c'e' (o se ne va con --pacchetti);
 #   - con --nativo, solo col container openhab sano: OpenHAB/HABApp/frontail nativi,
 #     2.x compreso (pacchetti senza purge, cartelle, conffile rimasti, unita'), il
@@ -34,9 +42,10 @@
 #     possibile. Senza --nativo dice cosa resta del nativo;
 #   - con --pacchetti: i pacchetti che al controller non servono, ognuno solo se
 #     la sua condizione regge (OpenJDK se niente di nativo usa Java, linux-firmware
-#     col kernel Hardkernel 4.9 senza wifi/BT, nodejs, samba, ModemManager senza
-#     modem, compilatori senza dkms, nginx spento), con le dipendenze rimaste
-#     orfane. Se apt volesse togliere anche altro, la rimozione non parte;
+#     col kernel Hardkernel 4.9 senza wifi/BT, nemmeno una chiavetta ancora CD-ROM,
+#     nodejs, samba, ModemManager senza modem, compilatori senza dkms, nginx
+#     spento), con le dipendenze rimaste orfane; usb-modeswitch resta sempre. Se
+#     apt volesse togliere anche altro, la rimozione non parte;
 #   - con --undici-nativo, solo se il container deasy gira ed e' sano: Undici
 #     nativo (lighttpd, PHP, RXTX, Java Zulu, /opt/undici,
 #     /etc/undici, /var/www, undici.service, i dati della vecchia MariaDB in
@@ -52,10 +61,11 @@
 ###############################################################################
 set -u
 
-APPLY=false; NATIVO=false; PACCHETTI=false; UNDICI=false; HOSTS=(); FWD=()
+APPLY=false; NATIVO=false; PACCHETTI=false; UNDICI=false; DOPO=false; HOSTS=(); FWD=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply) APPLY=true; FWD+=(--apply) ;;
+    --dopo-aggiornamento) DOPO=true; FWD+=(--dopo-aggiornamento) ;;
     --nativo) NATIVO=true; FWD+=(--nativo) ;;
     --pacchetti) PACCHETTI=true; FWD+=(--pacchetti) ;;
     --undici-nativo) UNDICI=true; FWD+=(--undici-nativo) ;;
@@ -64,6 +74,9 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+if $DOPO && { $NATIVO || $PACCHETTI || $UNDICI; }; then
+  echo "--dopo-aggiornamento non si combina con --nativo, --pacchetti, --undici-nativo"; exit 1
+fi
 
 # Dal PC: lo script va a ogni centralina via ssh, con le stesse opzioni
 if [[ ${#HOSTS[@]} -gt 0 ]]; then
@@ -85,8 +98,17 @@ main() {
 $APPLY || echo "PROVA A VUOTO: niente viene tolto (--apply per farlo)"
 
 run() { if $APPLY; then "$@"; fi; }
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando).
+# Dal 1.9.0 il controller la vuole anche da 127.0.0.1 (Redmine #765); uno piu'
+# vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
 state_of() {
-  curl -s -m 10 "http://127.0.0.1:8888/api/$1" </dev/null \
+  curl -K <(ctrl_auth) -s -m 10 "http://127.0.0.1:8888/api/$1" </dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin).get('state',''))" 2>/dev/null
 }
 installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"; }
@@ -178,17 +200,34 @@ drop_repo() {
 before=$(df -h / | tail -1 | awk '{print $5" ("$4" liberi)"}')
 
 # Mai durante un backup (ferma i container), un aggiornamento di versione o del
-# controller (il rebuild gira in arfea-selfupdate e usa la cache di build)
-case "$(state_of backup/status)" in idle|completed|failed|"") ;; *) echo "backup in corso: riprova quando ha finito"; exit 0 ;; esac
-case "$(state_of system/releases/status)" in idle|completed|failed|done|"") ;; *) echo "aggiornamento in corso: riprova quando ha finito"; exit 0 ;; esac
-case "$(state_of system/update/status)" in idle|completed|failed|"") ;; *) echo "aggiornamento del controller in corso: riprova quando ha finito"; exit 0 ;; esac
-if systemctl is-active --quiet arfea-selfupdate 2>/dev/null || systemctl is-active --quiet arfea-controller-guard 2>/dev/null; then
-  echo "rebuild del controller in corso: riprova quando ha finito"; exit 0
+# controller (il rebuild gira in arfea-selfupdate e usa la cache di build): il motivo
+busy() {
+  case "$(state_of backup/status)" in idle|completed|failed|"") ;; *) echo "backup in corso"; return 0 ;; esac
+  case "$(state_of system/releases/status)" in idle|completed|failed|rolled_back|done|"") ;; *) echo "aggiornamento in corso"; return 0 ;; esac
+  case "$(state_of system/update/status)" in idle|completed|failed|"") ;; *) echo "aggiornamento del controller in corso"; return 0 ;; esac
+  if systemctl is-active --quiet arfea-selfupdate 2>/dev/null || systemctl is-active --quiet arfea-controller-guard 2>/dev/null; then
+    echo "rebuild del controller in corso"; return 0
+  fi
+  return 1
+}
+UB=/opt/docker_store/openhab/userdata/backup
+oh_health() { docker inspect -f '{{.State.Health.Status}}' openhab 2>/dev/null </dev/null; }
+# Dopo un aggiornamento OpenHAB puo' essere ancora in avvio (la recreate lo aspetta al
+# massimo 10 minuti) e le copie dell'userdata si tolgono solo con OpenHAB sano: si
+# aspetta lui, e che finisca un backup o un aggiornamento partito nel frattempo
+if $DOPO; then
+  for ((i = 0; i < 60; i++)); do
+    if ! busy >/dev/null && { ! compgen -G "$UB/*.tar" >/dev/null || [[ "$(oh_health)" == healthy ]]; }; then break; fi
+    sleep 30
+  done
 fi
+if why=$(busy); then echo "$why: riprova quando ha finito"; exit 0; fi
 
-# 1. Backup pre-migrazione di /opt/docker_store
+# 1. Backup pre-migrazione di /opt/docker_store: dopo un aggiornamento resta, si toglie
+#    solo a mano a impianto confermato in esercizio
 for f in /opt/docker_store-backup-*.tar.gz; do
   [[ -f "$f" ]] || continue
+  if $DOPO; then echo "backup pre-migrazione: $f ($(size_of "$f")) resta, si toglie a mano"; continue; fi
   echo "backup pre-migrazione: $f ($(size_of "$f"))"
   run rm -f "$f"
 done
@@ -196,9 +235,8 @@ done
 # 1b. La copia tar dell'userdata che l'immagine OpenHAB scrive a ogni cambio di
 #     versione (300-620 MB sulle C4): con OpenHAB sano non serve piu', e il
 #     controller fa un backup suo prima di ogni aggiornamento (Redmine #366)
-UB=/opt/docker_store/openhab/userdata/backup
 if compgen -G "$UB/*.tar" >/dev/null; then
-  if [[ "$(docker inspect -f '{{.State.Health.Status}}' openhab 2>/dev/null </dev/null)" == healthy ]]; then
+  if [[ "$(oh_health)" == healthy ]]; then
     for f in "$UB"/*.tar; do
       echo "copia dell'userdata di OpenHAB: $f ($(size_of "$f"))"
       run rm -f "$f"
@@ -384,8 +422,11 @@ done
 # 6. execpipe: il vecchio OpenHAB in docker scriveva comandi in /opt/mypipe e un
 #    ciclo da root (/opt/execpipe.sh, @reboot nel crontab) li eseguiva. Il
 #    controller fa queste cose dalla sua API: si toglie se nessun container la monta.
+#    Dopo un aggiornamento resta: e' della migrazione, si toglie a mano
 if [[ -e /opt/execpipe.sh || -p /opt/mypipe ]] || crontab -l 2>/dev/null | grep -q execpipe; then
-  if docker ps -aq </dev/null | xargs -r docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' | grep -qx /opt/mypipe; then
+  if $DOPO; then
+    echo "execpipe: resta, si toglie a mano"
+  elif docker ps -aq </dev/null | xargs -r docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' | grep -qx /opt/mypipe; then
     echo "execpipe: resta, un container monta ancora /opt/mypipe"
   else
     echo "execpipe: ciclo fermato, riga @reboot tolta dal crontab di root, /opt/mypipe e /opt/execpipe.sh tolti"
@@ -517,6 +558,27 @@ if $PACCHETTI || $UNDICI; then
 fi
 
 # 8. Pacchetti che a una centralina col controller non servono, ognuno con la sua condizione
+
+# Un dispositivo wifi o bluetooth, anche una chiavetta USB che non e' ancora wifi: molte
+# chiavette Realtek partono come CD-ROM coi driver per Windows (0bda:1a2b, /dev/sr0) e le
+# passa a wifi solo la regola udev di usb-modeswitch-data. Fermo cosi', niente wlan0, ma
+# il wifi c'e' (Redmine #813). Riconosciuta dal nome in lsusb o da una regola di
+# usb_modeswitch per il suo id
+wifi_bt_present() {
+  local d v p rules
+  if compgen -G '/sys/class/net/*/wireless' >/dev/null || compgen -G '/sys/class/net/*/phy80211' >/dev/null \
+     || compgen -G '/sys/class/bluetooth/*' >/dev/null; then return 0; fi
+  if command -v lsusb >/dev/null \
+     && lsusb </dev/null 2>/dev/null | grep -qiE 'wlan|wireless|wi-?fi|802\.11|bluetooth'; then return 0; fi
+  rules=$(cat /usr/lib/udev/rules.d/40-usb_modeswitch.rules /lib/udev/rules.d/40-usb_modeswitch.rules 2>/dev/null)
+  [[ -n "$rules" ]] || return 1
+  for d in /sys/bus/usb/devices/*/idVendor; do
+    v=$(cat "$d" 2>/dev/null) && p=$(cat "${d%/idVendor}/idProduct" 2>/dev/null) || continue
+    grep -qF "ATTR{idVendor}==\"$v\", ATTR{idProduct}==\"$p\"" <<<"$rules" && return 0
+  done
+  return 1
+}
+
 ROOTS=(); GONE=""
 if $PACCHETTI; then
   jdk=()
@@ -527,8 +589,7 @@ if $PACCHETTI; then
   elif [[ ${#jdk[@]} -gt 0 ]]; then ROOTS+=("${jdk[@]}"); fi
   if installed linux-firmware; then
     if [[ "$K" != 4.9.* || ! -d /media/boot ]]; then echo "pacchetti: linux-firmware resta (kernel $K)"
-    elif compgen -G '/sys/class/net/*/wireless' >/dev/null || compgen -G '/sys/class/net/*/phy80211' >/dev/null \
-         || compgen -G '/sys/class/bluetooth/*' >/dev/null; then
+    elif wifi_bt_present; then
       echo "pacchetti: linux-firmware resta, c'e' un dispositivo wifi o bluetooth"
     else ROOTS+=(linux-firmware); fi
   fi
@@ -580,7 +641,10 @@ if [[ ${#ROOTS[@]} -gt 0 ]]; then
     openssh-client python3 python3-yaml python3-requests python3-urllib3 python3-certifi python3-idna
     python3-chardet curl wget ca-certificates xz-utils git rsync socat jq iw wpasupplicant ufw iptables
     nftables unattended-upgrades sudo cron vim nano htop zip unzip systemd-dev slirp4netns
-    fuse-overlayfs"
+    fuse-overlayfs usb-modeswitch usb-modeswitch-data"
+  # usb-modeswitch arriva come raccomandato di ModemManager e se ne andava con lui da
+  # orfano: al riavvio dopo una chiavetta wifi restava CD-ROM, e con lei create_ap e gli
+  # Shelly del suo wifi (Redmine #813)
   # le chiavi dei repository (docker, sury, nodesource, ...): senza, apt update li rifiuta
   PROTECT+=" $(dpkg-query -W -f='${Package}\n' '*keyring*' 2>/dev/null | tr '\n' ' ')"
   if $undici_native || ! $UNDICI; then
@@ -669,8 +733,9 @@ if $UNDICI; then
 fi
 
 # 8b. Il repository NodeSource (openHABian lo metteva per frontail) quando nodejs non
-#     c'e', o se ne va adesso: da li' non viene altro
-if [[ "$(dpkg-query -W -f='${Status}' nodejs 2>/dev/null)" != *" installed" ]] \
+#     c'e', o se ne va adesso: da li' non viene altro. Non dopo un aggiornamento
+if $DOPO; then :
+elif [[ "$(dpkg-query -W -f='${Status}' nodejs 2>/dev/null)" != *" installed" ]] \
    || { ! $APPLY && [[ "$GONE" == *" nodejs "* ]]; }; then
   drop_repo 'deb\.nodesource\.com'
 fi
@@ -690,7 +755,10 @@ if ! grep -qsE '^[[:space:]]*SystemMaxUse=' /etc/systemd/journald.conf /etc/syst
   fi
 fi
 run journalctl --vacuum-size=200M >/dev/null 2>&1 || true
-run find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" \) -delete 2>/dev/null || true
+# tranne la storia di apt e dpkg: pochi KB, ed e' l'unico modo di sapere poi quale
+# pacchetto se n'e' andato e quando (Redmine #813)
+run find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" \) \
+  ! -path '/var/log/apt/*' ! -name 'dpkg.log*' -delete 2>/dev/null || true
 
 echo "disco prima: $before, dopo: $(df -h / | tail -1 | awk '{print $5" ("$4" liberi)"}')"
 docker ps -a --format '{{.Names}} {{.Status}}' </dev/null | grep -v " Up " | sed 's/^/container non su: /' || true

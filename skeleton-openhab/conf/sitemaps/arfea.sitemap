@@ -19,7 +19,6 @@ sitemap arfea label="ARFEA" {
 
         Frame label="Servizi" {
             Text item=arfea_openhab_state          label="OpenHAB [%s]"           icon="switch"
-            Text item=arfea_samba_state            label="Samba [%s]"             icon="network"    visibility=[arfea_samba_state!="not_created"]
             Text item=arfea_mosquitto_state        label="Mosquitto [%s]"         icon="mqtt"       visibility=[arfea_mosquitto_state=="running"]
             Text item=arfea_habapp_state           label="HABApp [%s]"            icon="settings"   visibility=[arfea_habapp_state!="not_created"]
             Text item=arfea_zwave_state            label="Z-Wave JS UI [%s]"      icon="zwave"      visibility=[arfea_zwave_state!="not_created"]

@@ -1,8 +1,15 @@
 # ── Sicurezza ──
-# - API key: richiesta solo per accesso da LAN (browser/curl)
-# - localhost: accesso libero (OpenHAB regole JS)
+# - Interfacce dei servizi accessori (zwave-js-ui, zigbee2mqtt, node-red, otbr):
+#   raggiungibili solo da VPN, host e container, non dalla LAN (dal 1.9.1). Per
+#   un servizio che deve restare aperto in LAN: lan_access: true; dalla Web UI
+#   si apre anche per un tempo limitato.
+# - API key: richiesta a OGNI connessione, anche localhost, reti docker e VPN
+#   (dal controller 1.9.0). Vuota o col segnaposto la genera il controller.
+# - openhab_api_key: chiave limitata delle regole JS di OpenHAB, solo per le
+#   azioni del widget. La genera il controller e la scrive anche nel file che
+#   legge OpenHAB (openhab/userdata/arfea/controller-api-key).
 # - IP esterni: bloccati completamente
-# - Web UI: accessibile solo da IP privati (LAN)
+# - Web UI: accessibile solo da IP privati (LAN), con la API key
 # - Credenziali WebDAV: cambiare su ogni installazione!
 
 controller:
@@ -10,6 +17,7 @@ controller:
   data_path: /opt/docker_store
   log_level: info
   api_key: "CAMBIARE-CON-CHIAVE-UNICA"
+  openhab_api_key: ""          # vuota = la genera il controller al primo avvio
   update_url: "https://cloud.domoticaundici.it/ota/arfea-controller.tar.xz"
   # Manifest delle versioni immagine certificate (openhab/habapp/...).
   # Vuoto = funzione disattivata. Distinto da update_url (codice controller).
@@ -123,7 +131,8 @@ services:
       - /opt/docker_store/openhab/conf:/openhab/conf
       - /opt/docker_store/openhab/userdata:/openhab/userdata
       - /opt/docker_store/openhab/cont-init.d:/etc/cont-init.d
-      - /etc/openvpn:/etc/openvpn
+      # /etc/openvpn non c'e' piu' (Redmine #773): non lo usava nessuno e ci sono
+      # le chiavi della VPN. Sugli impianti lo toglie la release 2026.11.01.
       - /run/dbus:/run/dbus:ro    # BLE per commissioning Matter
     environment:
       CRYPTO_POLICY: "unlimited"
@@ -140,31 +149,6 @@ services:
       start_period: 120
     log_max_size: "10m"
 
-  # Samba non e' piu' core: spento, resta per gli impianti migrati che lo
-  # usavano (probabilmente si toglie). Unico servizio a :latest, fuori da
-  # releases.json.
-  samba:
-    enabled: false
-    core: false
-    image: "ghcr.io/servercontainers/samba:latest"
-    container_name: samba
-    restart_policy: unless-stopped
-    ports:
-      - "139:139"
-      - "445:445"
-    volumes:
-      - /opt/docker_store/openhab/conf:/host/openhab-conf
-      - /opt/docker_store/openhab/userdata/backup:/host/openhab-backup
-    environment:
-      TZ: "Europe/Rome"
-      ACCOUNT_openhab: "openhab"
-      UID_openhab: "9001"
-      GROUP_openhab: "9001"
-      GROUPS_openhab: "openhab"
-      SAMBA_VOLUME_CONFIG_conf: "[openhab-conf]; path = /host/openhab-conf; browseable = yes; read only = no; guest ok = yes; valid users = openhab; admin users = openhab; comment = openhab-conf"
-      SAMBA_VOLUME_CONFIG_backup: "[openhab-backup]; path = /host/openhab-backup; browseable = yes; read only = no; guest ok = yes; valid users = openhab; admin users = openhab; comment = openhab-backup"
-    log_max_size: "10m"
-
   # ──────────────────────────────────────────────
   # AUTO-DIPENDENZA (attivato automaticamente)
   # ──────────────────────────────────────────────
@@ -178,6 +162,10 @@ services:
     ports:
       - "1883:1883"
       - "8883:8883"
+    # Sulle installazioni nuove il broker non si raggiunge dalla LAN, solo da
+    # host, container e VPN (Redmine #769). Con dispositivi MQTT in LAN (Shelly,
+    # Tasmota, ...) mettere true: allora conviene anche una password (password_file).
+    lan_access: false
     volumes:
       - /opt/docker_store/mosquitto/config:/mosquitto/config
       - /opt/docker_store/mosquitto/data:/mosquitto/data
@@ -279,6 +267,8 @@ services:
       OT_LOG_LEVEL: "5"
       OT_TREL: "1"
       OT_WEB_LISTEN_PORT: "8088"
+      OT_REST_LISTEN_PORT: "8081"   # il default di otbr, scritto qui perche' il controller
+                                    # chiude le porte alla LAN ricavandole da arfea.yml (#769)
     dns:
       - 127.0.0.1
     healthcheck:

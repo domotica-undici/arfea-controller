@@ -18,6 +18,7 @@ altro (_OBSOLETE_RULE_FILES), che si tolgono quando chi le sostituisce e' a bord
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import os
@@ -138,6 +139,46 @@ def _mqtt_host(text: str) -> tuple[str, int, int]:
         return ("", -1, -1)
     return (m.group(3), sec.start(1) + m.start(3), sec.start(1) + m.end(3))
 _ROOT_FILES = ["config.yml", "logging.yml"]
+
+# config.yml scritti dal vecchio HABApp (Redmine #828). Fino alla 25.12 HABApp li
+# convertiva da solo, in memoria; la 26.x ha tolto queste conversioni e si ferma
+# con un errore di validazione, in riavvio continuo:
+#  - mqtt.connection.client_id: si chiama identifier dalla 2024.02;
+#  - un topic con la QoS vuota ("- - '#'" e sotto "  - "): dalla 2024.11 la 25.12
+#    lo trasformava nel solo topic, con la QoS di default.
+# Si cambia il testo (i commenti restano) solo nella sezione mqtt, e si scrive
+# solo se il file riletto e' quello atteso.
+_CLIENT_ID_RE = re.compile(r"(?m)^([ \t]+)client_id:")
+_IDENTIFIER_RE = re.compile(r"(?m)^[ \t]+identifier:")
+_CLIENT_ID_LINE_RE = re.compile(r"(?m)^[ \t]+client_id:.*(?:\n|\Z)")
+_EMPTY_QOS_TOPIC_RE = re.compile(
+    r"""(?m)^([ \t]*)- - ('[^'\n]*'|"[^"\n]*"|[^\s#'"][^\n]*?)[ \t]*(?:[ \t]#[^\n]*)?\n"""
+    r"""\1  -[ \t]*(?:null|~)?[ \t]*(?:#[^\n]*)?(?:\n|\Z)""")
+# identifier esiste dalla 2024.02: sotto, il client_id resta com'e'.
+_IDENTIFIER_SINCE = (24, 2)
+
+
+def _old_mqtt_format(data: dict, rename_client_id: bool = True) -> dict | None:
+    """La config come la vuole HABApp 26, ricavata da quella letta; None se non
+    c'e' niente da convertire."""
+    mqtt = data.get("mqtt") if isinstance(data, dict) else None
+    if not isinstance(mqtt, dict):
+        return None
+    out = copy.deepcopy(data)
+    changed = False
+    conn = out["mqtt"].get("connection")
+    if rename_client_id and isinstance(conn, dict) and "client_id" in conn:
+        cid = conn.pop("client_id")
+        conn.setdefault("identifier", cid)
+        changed = True
+    sub = out["mqtt"].get("subscribe")
+    topics = sub.get("topics") if isinstance(sub, dict) else None
+    if isinstance(topics, list):
+        for i, t in enumerate(topics):
+            if isinstance(t, list) and len(t) == 2 and t[1] is None:
+                topics[i] = t[0]
+                changed = True
+    return out if changed else None
 
 # Marker con la versione del codice effettivamente deployata in
 # openhab/conf/habapp. I sorgenti (arfea-controller/habapp/<ver>) possono essere
@@ -335,6 +376,12 @@ class HABAppManager:
         self._ensure_params(selected)
         self._ensure_logging(src, dest)
         ok, msg = self._ensure_config(src, dest)
+        # Un config.yml del vecchio HABApp con un token valido resta, ma HABApp 26
+        # non lo accetta piu' (Redmine #828): passa dall'aggiornamento di versione.
+        try:
+            self.upgrade_config_format()
+        except OSError as exc:
+            logger.warning("HABApp: formato di config.yml non aggiornato: %s", exc)
 
         # Marker: da qui in poi si sa quale versione GIRA, non solo quale e'
         # a bordo. Senza, un OTA che porta sorgenti nuovi senza deployarli
@@ -342,6 +389,7 @@ class HABAppManager:
         (dest / _VERSION_MARKER).write_text(f"{src.name}\n")
 
         _chown_tree(dest)
+        self.secure_config_files()
 
         if not selected:
             logger.info("HABApp: nessuna funzione attiva, deployata la sola base")
@@ -495,6 +543,7 @@ class HABAppManager:
             )
 
         dst.write_text(text)
+        dst.chmod(0o600)          # il token admin in chiaro (Redmine #774)
         logger.info("HABApp: config.yml scritto con un nuovo token admin")
         return (True, "")
 
@@ -568,6 +617,77 @@ class HABAppManager:
         cfg_file.write_text(text[:a] + "mosquitto" + text[b:])
         return f"{host} -> mosquitto"
 
+    def _engine_version(self) -> tuple[int, ...] | None:
+        """Versione del motore dal tag dell'immagine in arfea.yml (26.10.1 ->
+        (26, 10, 1)); None se il tag non e' un numero di versione."""
+        svc = self.cfg.config.services.get("habapp")
+        tag = (svc.image if svc else "").rsplit("/", 1)[-1].partition(":")[2]
+        try:
+            return tuple(int(x) for x in tag.split("."))
+        except ValueError:
+            return None
+
+    def upgrade_config_format(self) -> str:
+        """Porta un config.yml del vecchio HABApp al formato che HABApp 26 accetta
+        (Redmine #828): client_id -> identifier, topic con la QoS vuota -> il
+        solo topic. E' quello che la 25.12 faceva da sola in memoria: il
+        significato non cambia, e il file nuovo va bene anche alla 25.12.
+        Copia del file prima in config.yml.bak-<epoca>. Ritorna cosa e' stato
+        fatto, vuoto se niente."""
+        cfg_file = self.config_dir() / "config.yml"
+        if not cfg_file.is_file():
+            return ""
+        text = cfg_file.read_text()
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError:
+            return ""
+        engine = self._engine_version()
+        rename = engine is None or engine >= _IDENTIFIER_SINCE
+        wanted = _old_mqtt_format(data, rename)
+        if wanted is None:
+            return ""
+
+        sec = _MQTT_SECTION_RE.search(text)
+        if not sec:
+            return ""
+        body = sec.group(1)
+        done = []
+        if rename and _CLIENT_ID_RE.search(body):
+            if _IDENTIFIER_RE.search(body):
+                body = _CLIENT_ID_LINE_RE.sub("", body)
+            else:
+                body = _CLIENT_ID_RE.sub(r"\1identifier:", body)
+            done.append("client_id -> identifier")
+        body, n = _EMPTY_QOS_TOPIC_RE.subn(r"\1- \2\n", body)
+        if n:
+            done.append(f"{n} topic con la QoS vuota -> QoS di default")
+        new = text[:sec.start(1)] + body + text[sec.end(1):]
+
+        try:
+            ok = yaml.safe_load(new) == wanted
+        except yaml.YAMLError:
+            ok = False
+        if not ok:
+            logger.warning(
+                "HABApp: config.yml nel formato del vecchio HABApp (client_id o topic con la "
+                "QoS vuota nella sezione mqtt), che HABApp 26 rifiuta e non parte: non so "
+                "convertirlo da solo, va corretto a mano (Redmine #828)")
+            return ""
+
+        backup = cfg_file.with_name(f"config.yml.bak-{int(time.time())}")
+        shutil.copy2(cfg_file, backup)
+        st = cfg_file.stat()
+        os.chown(backup, st.st_uid, st.st_gid)
+        tmp = cfg_file.with_name(".config.yml.nuovo")
+        tmp.write_text(new)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        tmp.chmod(0o600)          # il token admin in chiaro (Redmine #774)
+        tmp.replace(cfg_file)
+        msg = "config.yml nel formato di HABApp 26: " + ", ".join(done)
+        logger.warning("HABApp: %s (copia del precedente in %s)", msg, backup.name)
+        return msg
+
     def _probe(self, url: str) -> bool | None:
         """True/False: l'url risponde dal container HABApp. None: non si sa
         (container fermo, exec fallito)."""
@@ -595,6 +715,29 @@ class HABAppManager:
             return ""
         user = str(user or "")
         return user if _TOKEN_RE.match(user) else ""
+
+    def current_token_name(self) -> str:
+        """Nome del token admin che HABApp usa adesso (da config.yml), "" se non
+        c'e' o non si legge: in quel caso i token di HABApp non si revocano."""
+        tok = self._read_token(self.config_dir() / "config.yml")
+        parts = tok.split(".")
+        return parts[1] if len(parts) >= 3 else ""
+
+    def secure_config_files(self) -> list[str]:
+        """config.yml e le sue copie hanno il token admin di OpenHAB in chiaro:
+        0600, leggibili solo da 9001 (HABApp e OpenHAB, Redmine #774)."""
+        fixed = []
+        d = self.config_dir()
+        for f in sorted(d.glob("config.yml*")):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_mode & 0o077:
+                    f.chmod(0o600)
+                    fixed.append(f.name)
+            except OSError as exc:
+                logger.warning("HABApp: permessi di %s non sistemati: %s", f.name, exc)
+        if fixed:
+            logger.info("HABApp: permessi 0600 su %s", ", ".join(fixed))
+        return fixed
 
     def _mint_token(self) -> tuple[str, str]:
         if self.docker is None:
@@ -660,6 +803,15 @@ class HABAppManager:
                 return (False,
                         f"sha256 non combacia per il codice HABApp {version} "
                         f"(atteso {sha256}, calcolato {digest})")
+
+            # Firma del tarball (Redmine #772), oltre allo sha256 di releases.json:
+            # e' codice che gira dentro HABApp con il token admin di OpenHAB.
+            from . import ota_signature
+            try:
+                ota_signature.OtaTrust(self._data_path / "arfea-controller").verify_download(
+                    url, tmp_tar, ota_signature.KIND_HABAPP, version)
+            except ota_signature.SignatureError as exc:
+                return (False, f"Codice HABApp {version} rifiutato: {exc}")
 
             if staging.exists():
                 shutil.rmtree(staging)

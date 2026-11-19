@@ -1,0 +1,10 @@
+# Servizi da togliere dagli impianti all'apply di questa release (Redmine #763).
+# Li toglie il controller (dal 1.9.4): ferma e cancella il container, toglie il
+# servizio da arfea.yml e prova a togliere l'immagine. La release deve avere
+# controller_min "1.9.4".
+#
+# samba condivideva openhab/conf in scrittura, con utente e password fissi del
+# template e l'accesso guest: chi era in LAN poteva scrivere regole, cioe'
+# eseguire codice in OpenHAB. Le cartelle condivise erano quelle di OpenHAB:
+# togliendolo non si perde nessun dato. I file si raggiungono via SSH/SFTP.
+- samba

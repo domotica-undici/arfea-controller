@@ -286,8 +286,9 @@ deploy_openhab_skeleton() {
   if [[ -d "$SK/cont-init.d" ]]; then
     mkdir -p "$DATA_PATH/openhab/cont-init.d"
     cp -r "$SK/cont-init.d/." "$DATA_PATH/openhab/cont-init.d/"
-    chmod +x "$DATA_PATH/openhab/cont-init.d/"* 2>/dev/null || true
-    chown -R "$OH_UID:$OH_GID" "$DATA_PATH/openhab/cont-init.d"
+    chmod 755 "$DATA_PATH/openhab/cont-init.d" "$DATA_PATH/openhab/cont-init.d/"* 2>/dev/null || true
+    # di root: l'entrypoint di OpenHAB li esegue da root (Redmine #773)
+    chown -R root:root "$DATA_PATH/openhab/cont-init.d"
   fi
   log "skeleton OpenHAB deployato"
 }
@@ -360,10 +361,20 @@ setup_openhab_admin() {
 # stesso codice che usa dopo un OTA: qui non serve PyYAML sull'host, che su
 # Armbian puo' mancare (prima ogni componente veniva saltato in silenzio,
 # Redmine #384). Se non riesce, il controller ritenta da solo ogni 10 minuti.
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando,
+# che si vede con ps). Dal 1.9.0 il controller la vuole anche da 127.0.0.1
+# (Redmine #765); uno piu' vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' "$CTRL_DIR/config/arfea.yml" 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
+
 import_ui() {
   [[ -d "$CTRL_DIR/skeleton-openhab/ui" ]] || return 0
   local resp msg
-  resp=$(curl -s --max-time 420 -X POST "http://127.0.0.1:8888/api/system/import-ui" 2>/dev/null || true)
+  resp=$(curl -K <(ctrl_auth) -s --max-time 420 -X POST "http://127.0.0.1:8888/api/system/import-ui" 2>/dev/null || true)
   msg=$(echo "$resp" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
   if [[ "$resp" == *'"success":true'* ]]; then
     log "UI OpenHAB: ${msg}"

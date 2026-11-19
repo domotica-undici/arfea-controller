@@ -379,6 +379,16 @@
               <button class="btn btn-danger-ghost" id="btnApStop" onclick="apAction('stop')">Spegni ora</button>
             </div>
           </div>
+
+          <div class="card span-2" id="lanGuardCard">
+            <h2>Interfacce dei servizi</h2>
+            <p class="card-sub">Le pagine di zwave-js-ui, zigbee2mqtt, Node-RED e otbr non chiedono password: si raggiungono solo dalla VPN, dalla centralina e dai container. Per un servizio che deve restare aperto in LAN (per esempio una dashboard usata dal cliente) scegli &laquo;aperta in LAN&raquo;; per un intervento sul posto aprila per un tempo limitato.</p>
+            <div id="lanGuardState" class="status-bar status-idle">Caricamento...</div>
+            <div id="lanGuardList"></div>
+            <div id="mqttWarn"></div>
+            <h3>Certificato della VPN</h3>
+            <div id="vpnCerts" class="hint">Caricamento...</div>
+          </div>
         </div>
       </section>
 
@@ -428,7 +438,7 @@
           <div class="card">
             <h2>Ripristino</h2>
             <div id="backupList"></div>
-            <p class="hint" id="backupDlMsg" role="status"></p>
+            <p class="hint">Si ripristina solo l'ultimo backup della centralina. I backup non si scaricano: contengono chiavi e password.</p>
             <div class="row">
               <button class="btn btn-ghost" onclick="loadBackups()">Aggiorna elenco</button>
               <button class="btn btn-orange" id="btnRestore" onclick="runRestore()" disabled>Ripristina</button>
@@ -471,9 +481,14 @@ var backupPolling = null;
 
 // ── Auth ──────────────────────────────────────────────────
 
+// Dal 1.9.0 la chiave serve da qualsiasi rete, anche dalla VPN (Redmine #765).
+// L'accesso si prova su una rotta che la chiave limitata di OpenHAB non apre:
+// con quella la pagina non funzionerebbe.
+var LOGIN_CHECK = '/system/repairs';
+
 function doLogin() {
   API_KEY = document.getElementById('apiKeyInput').value;
-  apiFetch('/services').then(function(r) {
+  apiFetch(LOGIN_CHECK).then(function(r) {
     if (r.ok) {
       localStorage.setItem('arfea_api_key', API_KEY);
       document.getElementById('login').style.display = 'none';
@@ -491,7 +506,7 @@ function doLogin() {
   var saved = localStorage.getItem('arfea_api_key');
   if (saved) {
     API_KEY = saved;
-    apiFetch('/services').then(function(r) {
+    apiFetch(LOGIN_CHECK).then(function(r) {
       if (r.ok) {
         document.getElementById('login').style.display = 'none';
         document.getElementById('app').style.display = 'block';
@@ -625,6 +640,7 @@ function refreshAll() {
   refreshBackupStatus();
   refreshAddons();
   loadLinphone();
+  refreshLanGuard();
   resumeReleaseStatus();
 }
 
@@ -648,10 +664,10 @@ function refreshServices() {
       if (!show) return;
       if (s.state !== 'running') down.push(s.name);
       html += '<div class="service-row">';
-      html += '<span class="service-name">' + s.name + '</span>';
+      html += '<span class="service-name">' + esc(s.name) + '</span>';
       html += '<span>';
-      html += '<span class="badge ' + badgeClass + '">' + label + '</span> ';
-      html += '<button class="btn btn-ghost btn-small" title="Riavvia ' + s.name + '" aria-label="Riavvia ' + s.name + '" onclick="restartService(\'' + s.name + '\')">&#x21bb;</button>';
+      html += '<span class="badge ' + badgeClass + '">' + esc(label) + '</span> ';
+      html += '<button class="btn btn-ghost btn-small" title="Riavvia ' + esc(s.name) + '" aria-label="Riavvia ' + esc(s.name) + '" data-svc="' + esc(s.name) + '" onclick="restartService(this.dataset.svc)">&#x21bb;</button>';
       html += '</span>';
       html += '</div>';
     });
@@ -664,9 +680,9 @@ function refreshServices() {
 function refreshNetwork() {
   apiGet('/system/network').then(function(net) {
     var html = '';
-    html += '<div class="info-row"><span class="info-label">IP LAN</span><span>' + net.lan_ip + '</span></div>';
-    html += '<div class="info-row"><span class="info-label">IP VPN (supporto)</span><span>' + net.vpn_ip + '</span></div>';
-    html += '<div class="info-row"><span class="info-label">IP Pubblico</span><span>' + net.external_ip + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">IP LAN</span><span>' + esc(net.lan_ip) + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">IP VPN (supporto)</span><span>' + esc(net.vpn_ip) + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">IP Pubblico</span><span>' + esc(net.external_ip) + '</span></div>';
     document.getElementById('networkInfo').innerHTML = html;
   });
   refreshNetStatus(true);
@@ -683,6 +699,114 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
   });
+}
+
+// ── Interfacce dei servizi solo dalla VPN (Redmine #769) e certificato VPN (#782) ──
+
+function hhmm(epoch) {
+  var d = new Date(epoch * 1000);
+  return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+}
+
+function refreshLanGuard() {
+  apiGet('/system/lan-guard').then(renderLanGuard).catch(function() {});
+  apiGet('/system/vpn/certificates').then(renderVpnCerts).catch(function() {});
+}
+
+function renderLanGuard(st) {
+  var head = document.getElementById('lanGuardState');
+  if (st.applied) {
+    head.className = 'status-bar status-completed';
+    head.textContent = 'Regole attive' + (st.mode === 'systemd-run' ? ' (tramite systemd: il controller va ricreato col compose nuovo)' : '') + '.' +
+      (st.note ? ' ' + st.note : '');
+  } else {
+    head.className = 'status-bar status-failed';
+    head.textContent = 'Regole non applicate: ' + (st.error || 'stato sconosciuto');
+  }
+  setAlert('languard', st.applied ? null : 'err',
+    'Interfacce dei servizi: regole del firewall non applicate', 'rete');
+  var html = '';
+  (st.services || []).forEach(function(s) {
+    var badge, cls;
+    if (s.open_until) { badge = 'aperta in LAN fino alle ' + hhmm(s.open_until); cls = 'badge-other'; }
+    else if (s.lan) { badge = 'aperta in LAN'; cls = 'badge-other'; }
+    else { badge = 'solo VPN'; cls = 'badge-running'; }
+    var sel = s.lan_access === true ? 'lan' : s.lan_access === false ? 'vpn' : 'default';
+    html += '<div class="service-row">';
+    html += '<span class="service-name">' + esc(s.name) + ' <small class="hint">porte ' + esc((s.ports || []).join(', ')) + '</small></span>';
+    html += '<span><span class="badge ' + cls + '">' + esc(badge) + '</span> ';
+    if (s.open_until) {
+      html += '<button class="btn btn-ghost btn-small" data-svc="' + esc(s.name) + '" onclick="lanClose(this.dataset.svc)">Chiudi</button>';
+    } else if (!s.lan) {
+      html += '<button class="btn btn-ghost btn-small" data-svc="' + esc(s.name) + '" onclick="lanOpen(this.dataset.svc)" title="Apri in LAN per 2 ore">Apri 2 ore</button>';
+    }
+    html += '<select class="sel" data-svc="' + esc(s.name) + '" onchange="lanAccess(this.dataset.svc, this.value)" aria-label="Accesso dalla LAN di ' + esc(s.name) + '">' +
+      '<option value="default"' + (sel === 'default' ? ' selected' : '') + '>predefinito</option>' +
+      '<option value="vpn"' + (sel === 'vpn' ? ' selected' : '') + '>solo VPN</option>' +
+      '<option value="lan"' + (sel === 'lan' ? ' selected' : '') + '>aperta in LAN</option></select>';
+    html += '</span></div>';
+    html += '<div class="hint" style="margin:-4px 0 6px">' + esc(s.reason) + '</div>';
+  });
+  document.getElementById('lanGuardList').innerHTML = html || '<p class="hint">Nessun servizio con porte da chiudere.</p>';
+
+  var m = st.mqtt || {};
+  var warn = document.getElementById('mqttWarn');
+  if (m.present && m.enabled && m.lan && m.anonymous !== false) {
+    var clients = (m.lan_clients || []).map(function(c) {
+      return esc(c.ip) + ' (' + esc(c.client) + ', ' + esc(new Date(c.last * 1000).toLocaleString()) + ')';
+    });
+    warn.innerHTML = '<div class="status-bar status-running"><b>Mosquitto si raggiunge dalla LAN' +
+      (m.anonymous ? ' senza password' : ' (password da verificare)') + '.</b> Chi &egrave; in LAN pu&ograve; comandare Zigbee e Z-Wave via MQTT. ' +
+      (clients.length ? 'Client in LAN visti nelle ultime 24 ore: ' + clients.join('; ') + '.' :
+        'Nelle ultime 24 ore nessun client dalla LAN: se non ci sono dispositivi MQTT in LAN si pu&ograve; mettere &laquo;solo VPN&raquo;.') +
+      '</div>';
+    setAlert('mqtt', 'warn', 'Mosquitto raggiungibile dalla LAN' + (m.anonymous ? ' senza password' : ''), 'rete');
+  } else {
+    warn.innerHTML = '';
+    setAlert('mqtt', null);
+  }
+}
+
+function lanOpen(name) {
+  if (!confirm('Aprire in LAN per 2 ore l\'interfaccia di ' + name + '? Chi è nella rete di casa potrà usarla senza password.')) return;
+  apiSend('/services/' + encodeURIComponent(name) + '/lan-open', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ minutes: 120 })
+  }).then(function(r) { if (!r.success) alert(r.message); refreshLanGuard(); });
+}
+
+function lanClose(name) {
+  apiPost('/services/' + encodeURIComponent(name) + '/lan-close').then(function(r) {
+    if (!r.success) alert(r.message); refreshLanGuard();
+  });
+}
+
+function lanAccess(name, value) {
+  var v = value === 'lan' ? true : value === 'vpn' ? false : null;
+  if (v === true && !confirm('Lasciare sempre aperta in LAN l\'interfaccia di ' + name + '? Chi è nella rete di casa potrà usarla senza password.')) {
+    refreshLanGuard(); return;
+  }
+  apiPutJson('/services/' + encodeURIComponent(name) + '/lan-access', { lan_access: v }).then(function(r) {
+    if (!r.success) alert(r.message); refreshLanGuard();
+  });
+}
+
+function renderVpnCerts(c) {
+  var el = document.getElementById('vpnCerts');
+  var list = (c && c.certificates) || [];
+  if (!list.length) {
+    el.textContent = (c && c.configs && c.configs.length) ? 'Config VPN trovata, ma nessun certificato leggibile.' :
+      'Nessuna config del client VPN sulla centralina.';
+    setAlert('vpncert', null);
+    return;
+  }
+  el.innerHTML = list.map(function(x) {
+    var when = new Date(x.not_after * 1000).toLocaleDateString();
+    var txt = (x.kind === 'CA' ? 'CA' : 'Certificato') + ' ' + esc(x.subject || x.source) + ': scade il ' + esc(when) +
+      ' (' + esc(String(x.days_left)) + ' giorni)';
+    return x.warning ? '<div class="status-bar status-failed">' + txt + '</div>' : '<div>' + txt + '</div>';
+  }).join('');
+  setAlert('vpncert', c.warning ? 'err' : null,
+    'Il certificato della VPN scade fra <b>' + esc(String(c.min_days_left)) + ' giorni</b>: rinnovalo prima che la centralina esca dalla VPN', 'rete');
 }
 
 function infoRow(label, value) {
@@ -936,7 +1060,7 @@ function scanWifi(force) {
     wifiNets.forEach(function(n, i) {
       html += '<div class="radio-item" onclick="pickWifi(' + i + ', this)"><div style="flex:1"><div class="radio-label">' +
         (n.security ? '&#x1F512; ' : '') + esc(n.ssid) + (n.in_use ? ' <span class="badge badge-running">in uso</span>' : '') +
-        '</div><div class="radio-sublabel">segnale ' + n.signal + '% &middot; canale ' + esc(n.channel) + (n.security ? ' &middot; ' + esc(n.security) : ' &middot; aperta') + '</div></div></div>';
+        '</div><div class="radio-sublabel">segnale ' + esc(n.signal) + '% &middot; canale ' + esc(n.channel) + (n.security ? ' &middot; ' + esc(n.security) : ' &middot; aperta') + '</div></div></div>';
     });
     document.getElementById('wifiList').innerHTML = html || (r.cached ? '' : '<p class="hint">Nessuna rete trovata</p>');
   }).catch(function() { btn.disabled = false; btn.textContent = 'Cerca reti'; });
@@ -983,7 +1107,7 @@ function renderAp(st, fillForms) {
   html += infoRow('Nome rete', '<b>' + esc(ap.ssid) + '</b>');
   html += infoRow('Password', '<code>' + esc(ap.password) + '</code>');
   html += infoRow('Indirizzo', 'http://' + esc(ip) + ':8888');
-  if (ap.active) html += infoRow('Dispositivi collegati', ap.clients);
+  if (ap.active) html += infoRow('Dispositivi collegati', esc(ap.clients));
   el.className = 'status-bar ' + (ap.active ? 'status-running' : 'status-idle');
   el.innerHTML = html;
   var g = ap.grace_seconds;
@@ -1027,9 +1151,9 @@ function apAction(what) {
 function refreshSystem() {
   apiGet('/system/info').then(function(info) {
     var html = '';
-    html += '<div class="info-row"><span class="info-label">Hostname</span><span>' + info.hostname + '</span></div>';
-    html += '<div class="info-row"><span class="info-label">Uptime</span><span>' + info.uptime + '</span></div>';
-    html += '<div class="info-row"><span class="info-label">Versione controller</span><span>' + info.version + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">Hostname</span><span>' + esc(info.hostname) + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">Uptime</span><span>' + esc(info.uptime) + '</span></div>';
+    html += '<div class="info-row"><span class="info-label">Versione controller</span><span>' + esc(info.version) + '</span></div>';
     document.getElementById('systemInfo').innerHTML = html;
     document.getElementById('hdrInfo').textContent = info.hostname + ' · controller ' + info.version;
     document.getElementById('ctrlVersion').textContent = info.version;
@@ -1039,7 +1163,7 @@ function refreshSystem() {
 // ── Services ──────────────────────────────────────────────
 
 function restartService(name) {
-  apiPost('/services/' + name + '/restart').then(function(r) {
+  apiPost('/services/' + encodeURIComponent(name) + '/restart').then(function(r) {
     setTimeout(refreshServices, 3000);
   });
 }
@@ -1177,15 +1301,15 @@ function loadBackups() {
       document.getElementById('backupList').innerHTML = '<p class="hint">Nessun backup disponibile.</p>';
       return;
     }
+    // Il controller rimanda solo l'ultimo backup, l'unico che si ripristina
+    // (Redmine #767). Il nome passa da esc() e da un attributo data-, non da
+    // una stringa dentro onclick.
     var html = '<div class="radio-group">';
     backups.forEach(function(b) {
-      html += '<div class="radio-item" style="display:flex; align-items:center; justify-content:space-between">';
-      html += '<div style="display:flex; align-items:center; flex:1; cursor:pointer" onclick="selectBackup(this.parentElement, \'' + b.name + '\')">';
+      html += '<div class="radio-item" data-name="' + esc(b.name) + '" onclick="selectBackup(this)" style="cursor:pointer">';
       html += '<input type="radio" name="backup" style="margin-right:10px">';
-      html += '<div><div class="radio-label">' + b.date + ' &mdash; ' + b.size_mb + ' MB</div>';
-      html += '<div class="radio-sublabel">' + b.name + '</div></div>';
-      html += '</div>';
-      html += '<button class="btn btn-ghost btn-small" style="margin-left:8px" onclick="downloadBackup(event, \'' + b.name + '\')" title="Scarica" aria-label="Scarica">&#x2B07;</button>';
+      html += '<div><div class="radio-label">' + esc(b.date) + ' &mdash; ' + esc(b.size_mb) + ' MB</div>';
+      html += '<div class="radio-sublabel">' + esc(b.name) + '</div></div>';
       html += '</div>';
     });
     html += '</div>';
@@ -1193,45 +1317,22 @@ function loadBackups() {
   });
 }
 
-function selectBackup(el, name) {
-  selectedBackup = name;
+function selectBackup(el) {
+  selectedBackup = el.getAttribute('data-name') || '';
   document.querySelectorAll('#backupList .radio-item').forEach(function(r) { r.classList.remove('selected'); });
   el.classList.add('selected');
   el.querySelector('input').checked = true;
-  document.getElementById('btnRestore').disabled = false;
+  document.getElementById('btnRestore').disabled = !selectedBackup;
 }
 
-// Il download lo fa il browser, col suo avanzamento e scrivendo su disco man
-// mano. Un link pero' non puo' portare X-API-Key: la pagina chiede al controller
-// un link a tempo per quel backup e lo apre. Passando il file da fetch() restava
-// tutto nel browser fino alla fine, senza un segno in pagina (Redmine #302).
-function downloadBackup(event, name) {
-  event.stopPropagation();
-  var msg = document.getElementById('backupDlMsg');
-  msg.textContent = 'Preparo il download di ' + name + '...';
-  apiFetch('/backup/download-link/' + encodeURIComponent(name), {method: 'POST'}).then(function(resp) {
-    return resp.json().catch(function() { return null; }).then(function(body) {
-      if (!resp.ok || !body || !body.url) {
-        msg.textContent = 'Download non avviato: ' + (resp.ok ? 'risposta del controller non valida' : apiErrorMessage(resp, body));
-        return;
-      }
-      var a = document.createElement('a');
-      a.href = body.url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      msg.textContent = 'Download di ' + name + ' avviato: l\'avanzamento è nei download del browser.';
-    });
-  }).catch(function() {
-    msg.textContent = 'Download non avviato: il controller non risponde.';
-  });
-}
+// I backup non si scaricano dalla Web UI (Redmine #767): contengono chiavi,
+// token e password. Il download col link a tempo (#302) e' stato tolto nel 1.9.0.
 
 function runRestore() {
   if (!selectedBackup) return;
   if (!confirm('Sei sicuro di voler ripristinare il backup?\n\n' + selectedBackup + '\n\nTutti i servizi verranno fermati.')) return;
-  apiPost('/backup/restore?backup_name=' + encodeURIComponent(selectedBackup)).then(function() {
+  apiPost('/backup/restore?backup_name=' + encodeURIComponent(selectedBackup)).then(function(res) {
+    if (res && res.success === false) { alert(res.message || 'Ripristino rifiutato'); return; }
     pollBackup();
   });
 }
@@ -1577,7 +1678,7 @@ function renderHabappParamsSelect(st) {
   }
   document.getElementById('btnSaveParams').disabled = false;
   sel.innerHTML = active.map(function(f) {
-    return '<option value="' + f.name + '">' + f.label + ' (params/' + f.params_file + ')</option>';
+    return '<option value="' + esc(f.name) + '">' + esc(f.label) + ' (params/' + esc(f.params_file) + ')</option>';
   }).join('');
   if (prev && active.some(function(f) { return f.name === prev; })) sel.value = prev;
   loadHabappParams();
@@ -1664,7 +1765,7 @@ function refreshDeviceServices() {
     var prev = sel.value;
     var names = services.map(function(s) { return s.name; })
       .filter(function(n) { return DEV_CAPABLE.indexOf(n) >= 0; });
-    sel.innerHTML = names.map(function(n) { return '<option value="' + n + '">' + n + '</option>'; }).join('');
+    sel.innerHTML = names.map(function(n) { return '<option value="' + esc(n) + '">' + esc(n) + '</option>'; }).join('');
     if (names.length === 0) { document.getElementById('devCurrent').innerHTML = ''; return; }
     if (prev && names.indexOf(prev) >= 0) sel.value = prev;
     loadDevices();
@@ -1780,23 +1881,33 @@ function checkReleases() {
       return;
     }
     st.className = 'status-bar status-running';
-    st.innerHTML = 'Aggiornamento disponibile: <b>' + (res.current_release || 'n/d') + '</b> → <b>' + res.latest_release + '</b>';
+    st.innerHTML = 'Aggiornamento disponibile: <b>' + esc(res.current_release || 'n/d') + '</b> → <b>' + esc(res.latest_release) + '</b>';
     var html = '';
     res.services.forEach(function(s) {
       // value = nome tecnico (quello che l'apply seleziona via CSV); label leggibile.
       var label = s.name === 'habapp-code' ? 'Regole HABApp (codice)' : s.name;
-      var versions = '<code>' + s.current_image + '</code> → <code>' + s.target_image + '</code>';
+      var versions = '<code>' + esc(s.current_image) + '</code> → <code>' + esc(s.target_image) + '</code>';
       if (s.enabled === false) {
         // Servizio spento: prende solo il tag, non c'e' niente da scegliere (#247)
-        html += '<div class="chk-row"><span><b>' + label + '</b> (spento)<br>' + versions +
+        html += '<div class="chk-row"><span><b>' + esc(label) + '</b> (spento)<br>' + versions +
           '<br><span class="hint">Si aggiorna solo la versione: la scarica quando lo accendi.</span></span></div>';
         return;
       }
-      html += '<label class="chk-row"><input type="checkbox" class="relchk" value="' + s.name + '" checked>' +
-        '<span><b>' + label + '</b><br>' + versions + '</span></label>';
+      html += '<label class="chk-row"><input type="checkbox" class="relchk" value="' + esc(s.name) + '" checked>' +
+        '<span><b>' + esc(label) + '</b><br>' + versions + '</span></label>';
     });
-    if (res.notes) html += '<p class="hint">' + res.notes.replace(/</g, '&lt;') + '</p>';
+    // Release con sole migrazioni, o segno di release indietro (Redmine #773)
+    var migr = res.migrations || [];
+    if (migr.length) {
+      html += '<div class="chk-row"><span><b>Migrazioni di versione</b>: ' + migr.map(esc).join(', ') +
+        '<br><span class="hint">Backup, poi le correzioni della release e il riavvio dei soli servizi interessati.</span></span></div>';
+    } else if (!res.services.length) {
+      html += '<div class="chk-row"><span>Nessun software da aggiornare: la centralina passa solo alla release <b>' +
+        esc(res.latest_release) + '</b>.</span></div>';
+    }
+    if (res.notes) html += '<p class="hint">' + esc(res.notes) + '</p>';
     document.getElementById('relDiff').innerHTML = html;
+    window.lastReleaseCheck = res;
     document.getElementById('btnRelApply').style.display = 'block';
   }).catch(function() {
     var st = document.getElementById('relStatus');
@@ -1810,11 +1921,18 @@ function checkReleases() {
 function applyReleases() {
   var checks = Array.prototype.slice.call(document.querySelectorAll('.relchk:checked'));
   var services = checks.map(function(c) { return c.value; });
-  var onlyIdle = document.querySelectorAll('.relchk').length === 0;   // solo servizi spenti
+  var onlyIdle = document.querySelectorAll('.relchk').length === 0;   // niente da scegliere
+  var migr = (window.lastReleaseCheck && window.lastReleaseCheck.migrations) || [];
   if (services.length === 0 && !onlyIdle) { alert('Seleziona almeno un software da aggiornare'); return; }
-  if (!confirm(onlyIdle
-      ? 'Aggiornare la versione dei servizi spenti?\n\nNessun download e nessun riavvio.'
-      : 'Aggiornare: ' + services.join(', ') + '?\n\nVerrà eseguito un backup e poi il riavvio dei servizi aggiornati.')) return;
+  var msg;
+  if (onlyIdle && migr.length) {
+    msg = 'Applicare le migrazioni della release (' + migr.join(', ') + ')?\n\nVerrà eseguito un backup e poi il riavvio dei soli servizi interessati.';
+  } else if (onlyIdle) {
+    msg = 'Passare alla nuova release?\n\nCambia solo la versione dei servizi spenti (se ce ne sono): nessun download e nessun riavvio.';
+  } else {
+    msg = 'Aggiornare: ' + services.join(', ') + '?\n\nVerrà eseguito un backup e poi il riavvio dei servizi aggiornati.';
+  }
+  if (!confirm(msg)) return;
   var btn = document.getElementById('btnRelApply');
   btn.disabled = true; btn.textContent = 'Aggiornamento avviato...';
   document.getElementById('btnRelCheck').disabled = true;

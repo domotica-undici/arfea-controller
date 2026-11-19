@@ -1,5 +1,8 @@
 FROM --platform=$BUILDPLATFORM python:3.11-slim
 
+# minisign verifica la firma dell'OTA (Redmine #772), age cifra i backup (#771):
+# i programmi ufficiali di Debian, per amd64, arm64 e armhf, senza crittografia
+# scritta a mano e senza wheel da compilare sulle Raspberry a 32 bit.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     dbus \
     curl \
@@ -7,6 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     util-linux \
     xz-utils \
     ffmpeg \
+    minisign \
+    age \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

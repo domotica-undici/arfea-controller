@@ -1051,14 +1051,26 @@ def _split_image_ref(image: str) -> tuple[str, str]:
     return image, "latest"
 
 
-def _parse_ports(port_list: list[str]) -> dict[str, int]:
-    """Convert ``host:container`` port strings to docker-py port bindings."""
+def _parse_ports(port_list: list[str]) -> dict[str, tuple[str, int]]:
+    """Converte ``host:container`` (o ``ip:host:container``) nei binding di docker-py.
+
+    Le porte si pubblicano solo in IPv4 (0.0.0.0), salvo un indirizzo scritto
+    in arfea.yml (Redmine #769): pubblicate anche su [::], le connessioni IPv6
+    passano dal docker-proxy, arrivano al container dal gateway del bridge e
+    scavalcano le regole che chiudono le interfacce alla LAN (lan_guard)."""
     result = {}
     for p in port_list:
-        parts = p.split(":")
+        spec, _, proto = str(p).partition("/")
+        proto = proto or "tcp"
+        parts = spec.split(":")
         if len(parts) == 2:
-            host_port, container_port = parts
-            result[f"{container_port}/tcp"] = int(host_port)
+            ip, (host_port, container_port) = "0.0.0.0", parts
+        elif len(parts) == 3:
+            ip, host_port, container_port = parts
+        else:
+            continue
+        if host_port.isdigit() and container_port.isdigit():
+            result[f"{container_port}/{proto}"] = (ip or "0.0.0.0", int(host_port))
     return result
 
 

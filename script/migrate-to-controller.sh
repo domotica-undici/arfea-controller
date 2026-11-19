@@ -85,6 +85,19 @@ log()  { echo "$(timestamp) $*"; }
 warn() { echo "$(timestamp) ATTENZIONE: $*" >&2; }
 die()  { echo "ERRORE: $*" >&2; exit 1; }
 
+# Domanda s/n con un default. Con la variabile d'ambiente (si/no) non chiede.
+# Se l'input finisce vale il default: preparaArfea-raspberry.sh passa una sola
+# risposta (printf 's\n' |), e un read a vuoto sotto set -e chiuderebbe la
+# migrazione a meta' (Redmine #779).
+ask_yn() {  # ask_yn <variabile> <s|n> <domanda>
+  local var=$1 def=$2 q=$3 v ans=""
+  v=${!var:-}
+  case "$v" in si|s|yes|y|1) return 0 ;; no|n|0) return 1 ;; esac
+  read -r -p "$q ($([[ $def == s ]] && echo S/n || echo s/N)): " ans || { ans=""; echo; }
+  [[ -n "$ans" ]] || ans=$def
+  [[ "$ans" =~ ^[SsYy] ]]
+}
+
 # ── Pre-check comuni ────────────────────────────────────────────────────────
 [[ $EUID -eq 0 ]] || die "esegui come root (sudo)"
 
@@ -207,6 +220,13 @@ configure_yml_base() {
   sed -i "s|^  update_url:.*|  update_url: \"${ARFEA_UPDATE_URL}\"|" "$YML"
   sed -i "s|^  releases_url:.*|  releases_url: \"${ARFEA_UPDATE_URL%/*}/releases.json\"|" "$YML"
   grep -qE '^  update_url: "https?://' "$YML" || die "update_url non impostato in $YML"
+  # Mosquitto resta raggiungibile dalla LAN, com'era prima della migrazione: ci
+  # possono essere dispositivi MQTT in LAN (Redmine #769). Il template delle
+  # installazioni nuove lo chiude; con un template piu' vecchio non c'e' niente da fare.
+  awk '/^  mosquitto:[[:space:]]*$/ { m = 1; print; next }
+       m && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { m = 0 }
+       m && /^    lan_access:[[:space:]]*false/ { sub(/false/, "true") }
+       { print }' "$YML" > "$YML.t" && mv "$YML.t" "$YML"
 }
 
 # Scrive l'immagine di UN servizio (la prima riga image: del suo blocco). Non
@@ -353,6 +373,17 @@ wait_openhab_running() {
 # copiato da deploy_arfea_skeleton in conf/sitemaps). Delega al controller, che
 # conia il token admin dalla console Karaf e fa le PUT REST. Non bloccante: il
 # controller comunque reimporta i widget nuovi al proprio avvio.
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando,
+# che si vede con ps). Dal 1.9.0 il controller la vuole anche da localhost e la
+# genera al primo avvio se in arfea.yml c'e' il segnaposto (Redmine #765): si
+# rilegge a ogni chiamata. Un controller piu' vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' "$DATA_PATH/arfea-controller/config/arfea.yml" 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
+
 import_arfea_ui() {
   log "Import widget/pagine ARFEA nella UI di OpenHAB..."
   local tries=0
@@ -360,7 +391,7 @@ import_arfea_ui() {
     tries=$((tries + 1)); [[ $tries -ge 30 ]] && break; sleep 2
   done
   if curl -fsS --max-time 3 http://localhost:8888/api/health >/dev/null 2>&1; then
-    ( curl -s --max-time 240 -X POST http://localhost:8888/api/system/import-ui >/dev/null 2>&1 || true ) &
+    ( curl -K <(ctrl_auth) -s --max-time 240 -X POST http://localhost:8888/api/system/import-ui >/dev/null 2>&1 || true ) &
     log "  import widget/pagine avviato (il controller usa il token Karaf)"
   else
     warn "  controller non raggiungibile su :8888: i widget verranno importati al suo avvio, o con import-ui-components.sh"
@@ -559,7 +590,8 @@ detect_native_services() {
     if svc_wanted mosquitto; then ENABLE_CTRL+=("mosquitto"); else NAT_OFF+=("mosquitto"); fi
   fi
 
-  # Samba (smbd/nmbd o unità "samba") -> abilitato sul controller
+  # Samba (smbd/nmbd o unità "samba"): si ferma e basta. Sul controller non c'e'
+  # piu' (dal 1.9.4, Redmine #763): condivideva openhab/conf in scrittura.
   local sfound=false swanted=false
   for u in smbd nmbd samba smb; do
     if svc_present "$u"; then
@@ -569,7 +601,7 @@ detect_native_services() {
   done
   if $sfound; then
     NAT_SAMBA=true
-    if $swanted; then ENABLE_CTRL+=("samba"); else NAT_OFF+=("samba"); fi
+    NAT_OFF+=("samba")
   fi
 
   # Node-RED (nodered.service) -> container del controller, alla stessa versione
@@ -926,26 +958,75 @@ PY
 # restano NULL finche' ogni nodo zwave non ritrasmette: ore, per le testine a
 # batteria (Redmine #275). Il db si porta solo se il controller estratto conosce
 # la persistenza: un broker senza non lo legge, e al primo avvio con la
-# persistenza caricherebbe valori vecchi di giorni. La config non si porta: il
-# broker del controller e' anonimo sulla 1883, e utenti, ACL, bridge e altri
-# listener del nativo vanno rifatti a mano.
+# persistenza caricherebbe valori vecchi di giorni.
+#
+# Utenti e ACL (Redmine #779): un nativo con password_file non diventa anonimo
+# senza dirlo. Il file delle password e quello delle ACL si portano nel broker
+# del controller (config dal template, con password_file e acl_file); l'accesso
+# anonimo resta come era sul nativo (mosquitto 1.x lo ammette anche con le
+# password, se allow_anonymous non dice false; dal 2.0 no). Bridge, PSK,
+# certificati e listener oltre la 1883 non si portano: lo si dice prima e si
+# chiede se continuare (MIGRATE_MOSQUITTO_SENZA_EXTRA=si per non chiedere).
+MOSQ_PW_FILE=""; MOSQ_ACL_FILE=""; MOSQ_EXTRA=""; MOSQ_ANON="true"
+detect_native_mosquitto_auth() {
+  svc_present mosquitto || return 0
+  local confs ver
+  confs=$(ls /etc/mosquitto/mosquitto.conf /etc/mosquitto/conf.d/*.conf 2>/dev/null || true)
+  [[ -n "$confs" ]] || return 0
+  # shellcheck disable=SC2086
+  MOSQ_PW_FILE=$(grep -hE '^[[:space:]]*password_file[[:space:]]' $confs | tail -1 | awk '{print $2}' || true)
+  # shellcheck disable=SC2086
+  MOSQ_ACL_FILE=$(grep -hE '^[[:space:]]*acl_file[[:space:]]' $confs | tail -1 | awk '{print $2}' || true)
+  [[ -z "$MOSQ_PW_FILE" || -f "$MOSQ_PW_FILE" ]] || { MOSQ_EXTRA+="password_file($MOSQ_PW_FILE assente) "; MOSQ_PW_FILE=""; }
+  [[ -z "$MOSQ_ACL_FILE" || -f "$MOSQ_ACL_FILE" ]] || { MOSQ_EXTRA+="acl_file($MOSQ_ACL_FILE assente) "; MOSQ_ACL_FILE=""; }
+  # shellcheck disable=SC2086
+  MOSQ_EXTRA+=$(grep -hoE '^[[:space:]]*(connection|psk_file|certfile|per_listener_settings[[:space:]]+true|auth_plugin|plugin)' $confs \
+          | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
+  # shellcheck disable=SC2086
+  if grep -hE '^[[:space:]]*listener[[:space:]]' $confs | awk '$2 != 1883' | grep -q .; then MOSQ_EXTRA+="listener(porte oltre la 1883) "; fi
+  # shellcheck disable=SC2086
+  MOSQ_ANON=$(grep -hE '^[[:space:]]*allow_anonymous[[:space:]]' $confs | tail -1 | awk '{print $2}' || true)
+  if [[ -z "$MOSQ_ANON" ]]; then
+    ver=$(mosquitto -h 2>/dev/null | grep -oE 'version [0-9]+' | awk '{print $2}' || true)
+    if [[ -n "$MOSQ_PW_FILE" && "${ver:-1}" -ge 2 ]]; then MOSQ_ANON=false; else MOSQ_ANON=true; fi
+  fi
+  MOSQ_EXTRA=${MOSQ_EXTRA% }
+  return 0
+}
+
 copy_native_mosquitto() {
   svc_present mosquitto || return 0
-  local confs loc file db dst="$DATA_PATH/mosquitto/data" extra
+  local confs loc file db dst="$DATA_PATH/mosquitto/data" cdir="$DATA_PATH/mosquitto/config"
+  local tpl="$DATA_PATH/arfea-controller/templates/mosquitto/mosquitto.conf"
   confs=$(ls /etc/mosquitto/mosquitto.conf /etc/mosquitto/conf.d/*.conf 2>/dev/null || true)
   if [[ -n "$confs" ]]; then
     # shellcheck disable=SC2086
     loc=$(grep -hE '^[[:space:]]*persistence_location[[:space:]]' $confs | tail -1 | awk '{print $2}' || true)
     # shellcheck disable=SC2086
     file=$(grep -hE '^[[:space:]]*persistence_file[[:space:]]' $confs | tail -1 | awk '{print $2}' || true)
-    # shellcheck disable=SC2086
-    extra=$(grep -hoE '^[[:space:]]*(password_file|acl_file|connection|psk_file|certfile|allow_anonymous[[:space:]]+false)' $confs \
-            | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
-    # shellcheck disable=SC2086
-    if grep -hE '^[[:space:]]*listener[[:space:]]' $confs | awk '$2 != 1883' | grep -q .; then extra+="listener(porte oltre la 1883) "; fi
-    if [[ -n "$extra" ]]; then
-      UPGRADE_NOTES+=("mosquitto nativo con ${extra% }: il broker del controller e' anonimo sulla 1883, riporta a mano in $DATA_PATH/mosquitto/config ciò che serve")
+  fi
+  if [[ -n "$MOSQ_PW_FILE$MOSQ_ACL_FILE" ]]; then
+    if [[ -f "$cdir/mosquitto.conf" ]]; then
+      UPGRADE_NOTES+=("mosquitto: $cdir/mosquitto.conf c'era gia', utenti e ACL del nativo NON portati: controlla che il broker non sia anonimo")
+    elif [[ ! -f "$tpl" ]]; then
+      UPGRADE_NOTES+=("mosquitto: manca il template del controller, utenti e ACL del nativo NON portati: il broker parte anonimo")
+    else
+      mkdir -p "$cdir"
+      sed -e "s/^allow_anonymous true/allow_anonymous $MOSQ_ANON/" "$tpl" > "$cdir/mosquitto.conf"
+      {
+        echo ""
+        echo "# Utenti e ACL del mosquitto nativo, portati da migrate-to-controller.sh (Redmine #779)"
+        if [[ -n "$MOSQ_PW_FILE" ]]; then cp -p "$MOSQ_PW_FILE" "$cdir/passwd"; echo "password_file /mosquitto/config/passwd"; fi
+        if [[ -n "$MOSQ_ACL_FILE" ]]; then cp -p "$MOSQ_ACL_FILE" "$cdir/acl"; echo "acl_file /mosquitto/config/acl"; fi
+      } >> "$cdir/mosquitto.conf"
+      chown -R 1883:1883 "$cdir"
+      chmod 600 "$cdir"/passwd "$cdir"/acl 2>/dev/null || true
+      log "  mosquitto: utenti${MOSQ_ACL_FILE:+ e ACL} del nativo portati nel broker del controller (allow_anonymous $MOSQ_ANON)"
+      UPGRADE_NOTES+=("mosquitto: utenti${MOSQ_ACL_FILE:+ e ACL} del nativo portati (allow_anonymous $MOSQ_ANON): un servizio nuovo che usa MQTT va configurato con utente e password")
     fi
+  fi
+  if [[ -n "$MOSQ_EXTRA" ]]; then
+    UPGRADE_NOTES+=("mosquitto nativo con $MOSQ_EXTRA: non portati nel broker del controller, rifalli a mano in $cdir se servono")
   fi
   loc="${loc:-/var/lib/mosquitto/}"; db="${loc%/}/${file:-mosquitto.db}"
   [[ -f "$db" ]] || return 0
@@ -1082,6 +1163,126 @@ run_migrate_hook() {
 # ═════════════════════════════════════════════════════════════════════════════
 # CREDENZIALI + OUTPUT FINALE (comuni)
 # ═════════════════════════════════════════════════════════════════════════════
+
+# ── Utenti OpenHAB con password banale (Redmine #779) ────────────────────────
+# Il vecchio stack creava l'admin di OpenHAB con password "admin"
+# (install.sh) e la migrazione si porta dietro la userdata: con
+# l'admin si scrivono regole, cioe' si esegue codice sulla centralina. Si
+# riconosce dall'hash di users.json, calcolato come OpenHAB (UserRegistryImpl:
+# PBKDF2WithHmacSHA512, 65536 giri, 512 bit; il sale e' la stringa base64 usata
+# come byte, non decodificata), e si cambia scrivendo sale e hash nuovi a
+# OpenHAB fermo, come fa changePassword (e togliendo le sessioni aperte).
+# La password nuova va in .credentials del controller (0600), come per
+# install.sh. MIGRATE_CAMBIA_PASSWORD_OH=no la lascia com'e' (solo avviso).
+OH_WEAK_USERS=""
+weak_openhab_users() {  # weak_openhab_users <users.json>: nomi con password banale
+  [[ -f "$1" ]] || return 0
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import base64, hashlib, json, sys
+d = json.load(open(sys.argv[1]))
+out = []
+for k, v in d.items():
+    u = v.get('value', {}) if isinstance(v, dict) else {}
+    nome, h, s = u.get('name', k), u.get('passwordHash'), u.get('passwordSalt')
+    if not h or not s:
+        continue
+    for cand in dict.fromkeys([nome, 'admin', 'openhab', 'habopen', 'password']):
+        if base64.b64encode(hashlib.pbkdf2_hmac('sha512', cand.encode(), s.encode(), 65536, 64)).decode() == h:
+            out.append(nome)
+            break
+print(' '.join(out))
+PY
+}
+save_oh_password() {  # save_oh_password <utente> <password>
+  local f="$DATA_PATH/arfea-controller/.credentials" k
+  if [[ "$1" == admin ]]; then k="OPENHAB_ADMIN"; else k="OPENHAB_$(echo "$1" | tr -c 'A-Za-z0-9\n' '_' | tr 'a-z' 'A-Z')"; fi
+  (
+    umask 077
+    { grep -vE "^${k}_(USER|PASS|STATE)=" "$f" 2>/dev/null || true
+      echo "${k}_USER=$1"
+      echo "${k}_PASS=$2"
+      echo "${k}_STATE=cambiata dalla migrazione $(date +%F) (era banale, Redmine #779)"
+    } > "$f.nuovo"
+    mv -f "$f.nuovo" "$f"
+  )
+  chmod 600 "$f"
+}
+fix_weak_openhab_users() {  # fix_weak_openhab_users <users.json>, con OpenHAB fermo
+  local f=$1 line u p
+  [[ -n "$OH_WEAK_USERS" && -f "$f" ]] || return 0
+  if [[ "${MIGRATE_CAMBIA_PASSWORD_OH:-si}" == no ]]; then
+    UPGRADE_NOTES+=("OpenHAB: password banale per $OH_WEAK_USERS, lasciata com'era (MIGRATE_CAMBIA_PASSWORD_OH=no): cambiala")
+    return 0
+  fi
+  while IFS=' ' read -r u p; do
+    [[ -n "$u" && -n "$p" ]] || continue
+    save_oh_password "$u" "$p"
+    log "  OpenHAB: password di '$u' cambiata (era banale), la nuova e' in $DATA_PATH/arfea-controller/.credentials"
+    UPGRADE_NOTES+=("OpenHAB: la password di '$u' era banale ed e' stata cambiata: la nuova e' in $DATA_PATH/arfea-controller/.credentials (chi entrava con quella vecchia usa questa)")
+  done < <(python3 - "$f" $OH_WEAK_USERS <<'PY'
+import base64, hashlib, json, os, sys
+p, deboli = sys.argv[1], set(sys.argv[2:])
+d = json.load(open(p))
+nuove = []
+for k, v in d.items():
+    u = v.get('value', {}) if isinstance(v, dict) else {}
+    if u.get('name', k) not in deboli or not u.get('passwordHash'):
+        continue
+    pw = os.urandom(12).hex()
+    salt = base64.b64encode(os.urandom(64)).decode()
+    u['passwordSalt'] = salt
+    u['passwordHash'] = base64.b64encode(hashlib.pbkdf2_hmac('sha512', pw.encode(), salt.encode(), 65536, 64)).decode()
+    if 'sessions' in u:
+        u['sessions'] = []
+    nuove.append((u.get('name', k), pw))
+st = os.stat(p)
+tmp = p + '.arfea-nuovo'
+with open(tmp, 'w') as fh:
+    json.dump(d, fh, indent=2)
+os.chown(tmp, st.st_uid, st.st_gid)
+os.chmod(tmp, st.st_mode & 0o777)
+os.replace(tmp, p)
+for n, pw in nuove:
+    print(n, pw)
+PY
+)
+}
+
+# A migrazione finita non deve restare nessun docker-socket-proxy (Redmine #779):
+# il vecchio compose lo metteva sulla rete "domotica" con POST e CONTAINERS
+# accesi, cioe' l'API di Docker (root sull'host) a ogni container della rete.
+check_socket_proxy_gone() {
+  local sp
+  sp=$(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | awk 'tolower($2) ~ /socket-proxy/ {print $1}' | tr '\n' ' ' || true)
+  [[ -n "${sp// /}" ]] || return 0
+  warn "docker-socket-proxy ancora presente: ${sp% }"
+  UPGRADE_NOTES+=("docker-socket-proxy ancora presente (${sp% }): da' l'API di Docker ai container della sua rete, toglilo (docker rm -f ${sp% })")
+}
+
+# Samba non c'e' piu' sul controller (dal 1.9.4, Redmine #763, #779): la
+# condivisione di openhab/conf era in scrittura, con utente e password fissi e
+# l'accesso guest, e chi era in LAN scriveva regole, cioe' eseguiva codice. Un
+# Samba del vecchio impianto si ferma; qui resta solo la nota per chi lo usava.
+SAMBA_ON=false
+decide_samba() {
+  SAMBA_ON=false
+  UPGRADE_NOTES+=("Samba fermato e non piu' disponibile (Redmine #763): i file di openhab/conf si raggiungono via SSH/SFTP con la chiave")
+}
+
+# Dopo il «Procedere?»: se il mosquitto nativo ha cose che non si portano, ci si
+# ferma qui, prima di toccare qualunque cosa.
+confirm_mosquitto_extra() {
+  [[ -n "$MOSQ_EXTRA" ]] || return 0
+  echo ""
+  echo "Il mosquitto nativo usa anche: $MOSQ_EXTRA."
+  echo "Il broker del controller li avra' solo se li rifai a mano dopo la migrazione"
+  echo "(utenti e ACL invece si portano da soli)."
+  if ! ask_yn MIGRATE_MOSQUITTO_SENZA_EXTRA n "Continuare la migrazione senza?"; then
+    echo "Annullato: niente e' stato toccato. Rilancia con MIGRATE_MOSQUITTO_SENZA_EXTRA=si per continuare."
+    exit 0
+  fi
+}
+
 save_credentials() {
   local CRED_FILE="/root/arfea-credentials.txt"
   cat > "$CRED_FILE" <<EOF
@@ -1386,7 +1587,11 @@ run_docker_migration() {
   while IFS= read -r n; do
     [[ -n "$n" ]] || continue
     s=$(ctrl_service_of "$n")
-    if [[ "$s" == frontail ]]; then OBSOLETE_CT+=("$n")
+    # docker-socket-proxy col POST acceso da' l'API di Docker a ogni container
+    # della rete "domotica" (Redmine #779): si toglie anche se ha un altro nome
+    if [[ "$s" == frontail ]] \
+       || [[ -z "$s" && "$(docker inspect -f '{{.Config.Image}}' "$n" 2>/dev/null)" == *socket-proxy* ]]; then
+      OBSOLETE_CT+=("$n")
     elif [[ -n "$s" && -z "${CT_OF[$s]:-}" ]]; then CT_OF[$s]="$n"; fi
   done < <(docker ps --format '{{.Names}}')
 
@@ -1661,6 +1866,15 @@ except Exception as e:
   fi
   check_disk_space docker
 
+  OH_WEAK_USERS=$(weak_openhab_users "$DEST/userdata/jsondb/users.json")
+  if [[ -n "$OH_WEAK_USERS" ]]; then
+    echo "OpenHAB: password banale per $OH_WEAK_USERS: viene cambiata (la nuova in .credentials del controller)"
+    echo ""
+  fi
+  if [[ " $ACTIVE " == *" samba "* ]]; then
+    echo "Samba: si ferma, sul controller non c'e' piu' (i file via SSH/SFTP)"
+    echo ""
+  fi
   echo "OPERAZIONI CHE VERRANNO ESEGUITE:"
   echo "  1) Backup completo di /opt/docker_store/"
   echo "  2) Stop dei container attivi (i dati NON vengono toccati)"
@@ -1670,6 +1884,7 @@ except Exception as e:
   echo ""
   read -r -p "Procedere? (s/n): " confirm
   [[ "$confirm" =~ ^[SsYy] ]] || { echo "Annullato."; exit 0; }
+  if [[ " $ACTIVE " == *" samba "* ]]; then decide_samba; fi
 
   ensure_compose_buildx
   ensure_docker_runs
@@ -1725,6 +1940,7 @@ except Exception as e:
     fix_jython_paths
     collect_upgrade_notes
   fi
+  fix_weak_openhab_users "$DEST/userdata/jsondb/users.json"
   chown -R "$OH_UID:$OH_GID" "$DEST/conf" "$DEST/userdata/jsondb" 2>/dev/null || true
 
   # 4. Configura arfea.yml
@@ -1736,7 +1952,7 @@ except Exception as e:
   for name in $ACTIVE; do
     case "$name" in
       docker-socket-proxy) ;;
-      habapp|node-red|samba) enable_service "$name" "$YML" ;;
+      habapp|node-red) enable_service "$name" "$YML" ;;
       zwave-js-ui)  enable_service "zwave-js-ui" "$YML" ;;
       zigbee2mqtt)  enable_service "zigbee2mqtt" "$YML" ;;
       mosquitto)    enable_service "mosquitto" "$YML" ;;
@@ -1799,6 +2015,7 @@ except Exception as e:
   wait_openhab_running
   import_arfea_ui
   setup_deasy
+  check_socket_proxy_gone
 
   local CRED_FILE; CRED_FILE=$(save_credentials)
   echo ""
@@ -2113,9 +2330,11 @@ deploy_arfea_skeleton() {
   if [[ -d "$SK/cont-init.d" ]]; then
     log "  cont-init.d -> $DEST/cont-init.d"
     cp -r "$SK/cont-init.d/." "$DEST/cont-init.d/"
-    chmod +x "$DEST/cont-init.d/"* 2>/dev/null || true
+    chmod 755 "$DEST/cont-init.d/"* 2>/dev/null || true
   fi
-  chown -R "$OH_UID:$OH_GID" "$DEST/conf" "$DEST/cont-init.d"
+  chown -R "$OH_UID:$OH_GID" "$DEST/conf"
+  # cont-init.d di root: l'entrypoint di OpenHAB la esegue da root (Redmine #773)
+  chown -R root:root "$DEST/cont-init.d"; chmod 755 "$DEST/cont-init.d"
 }
 
 # ── Ritocchi alla COPIA dei dati nativi, prima del primo avvio (Redmine #237) ──
@@ -2300,6 +2519,8 @@ run_native_migration() {
   detect_native_services
   detect_foreign_containers
   detect_native_serial
+  detect_native_mosquitto_auth
+  OH_WEAK_USERS=$(weak_openhab_users "$USERDATA/jsondb/users.json")
 
   echo ""
   echo "════════════════════════════════════════════════════════════"
@@ -2320,6 +2541,12 @@ run_native_migration() {
   $NAT_SAMBA     && echo "  - Samba       -> $(_stato samba)"
   $NAT_NODERED   && echo "  - Node-RED    -> $(_stato node-red)"
   $NAT_FRONTAIL  && echo "  - Frontail    -> solo disattivato (non più necessario)"
+  if [[ -n "$MOSQ_PW_FILE$MOSQ_ACL_FILE" ]]; then
+    echo "  Mosquitto con utenti${MOSQ_ACL_FILE:+ e ACL}: portati nel broker del controller (allow_anonymous $MOSQ_ANON)"
+  fi
+  [[ -z "$MOSQ_EXTRA" ]] || echo "  Mosquitto usa anche $MOSQ_EXTRA: NON si portano (domanda dopo la conferma)"
+  $NAT_SAMBA && echo "  Samba: si ferma, sul controller non c'e' piu'"
+  [[ -z "$OH_WEAK_USERS" ]] || echo "  OpenHAB: password banale per $OH_WEAK_USERS: viene cambiata (la nuova in .credentials del controller)"
   echo ""
   echo "Porte seriali rilevate (mapping 1:1 nel container openhab):"
   if [[ ${#SERIAL_DEVICES[@]} -gt 0 ]]; then
@@ -2368,6 +2595,15 @@ run_native_migration() {
   echo ""
   read -r -p "Procedere? (s/n): " confirm
   [[ "$confirm" =~ ^[SsYy] ]] || { echo "Annullato."; exit 0; }
+  confirm_mosquitto_extra
+  if [[ " ${ENABLE_CTRL[*]} " == *" samba "* ]]; then
+    decide_samba
+    if ! $SAMBA_ON; then
+      local _e=() _s
+      for _s in "${ENABLE_CTRL[@]}"; do [[ "$_s" == samba ]] || _e+=("$_s"); done
+      ENABLE_CTRL=("${_e[@]}"); NAT_OFF+=("samba")
+    fi
+  fi
 
   echo ""; log "[1/7] Verifica/installazione Docker..."
   ensure_docker
@@ -2396,6 +2632,7 @@ run_native_migration() {
   ensure_jsscripting_addon
   fix_persist_default
   collect_upgrade_notes
+  fix_weak_openhab_users "$DEST/userdata/jsondb/users.json"
   configure_yml_native
   fix_container_ip_refs
   fix_zigbee_frontend_port
@@ -2424,6 +2661,7 @@ run_native_migration() {
 
   import_arfea_ui
   setup_deasy
+  check_socket_proxy_gone
 
   echo ""; log "[7/7] Disabilito i servizi nativi (autostart solo Docker)..."
   disable_native_services

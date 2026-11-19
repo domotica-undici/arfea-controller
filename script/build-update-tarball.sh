@@ -26,7 +26,14 @@
 #     script/                 # Script utili (fallback manuali)
 #       import-ui-components.sh
 #       arfea-controller-guard.sh # guardiano sull'host (lo installa il controller)
+#       pulizia-post-migrazione.sh # pulizia del disco a fine aggiornamento di versione
 #     MANIFEST.sha256         # sha256 di ogni file (config/ esclusa)
+#
+# Accanto al tarball scrive la firma arfea-controller.tar.xz.minisig (Redmine
+# #772): minisign chiede la passphrase della chiave (ARFEA_OTA_KEY, default
+# ~/.arfea/ota-principale.key). Senza firma valida le centraline non lo
+# installano. Si rifiuta se app/keys ha chiavi di prova (ARFEA_OTA_PROVA=1 solo
+# per le prove); ARFEA_OTA_SENZA_FIRMA=1 costruisce senza firmare (non pubblicabile).
 #
 # Uso:
 #   ./script/build-update-tarball.sh
@@ -37,6 +44,14 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
+# shellcheck source=script/ota-firma.sh
+source "$SCRIPT_DIR/ota-firma.sh"
+KEYS_DIR="$REPO_DIR/arfea-controller/app/keys"
+ota_keys_check "$KEYS_DIR" || exit 1
+if [[ "${ARFEA_OTA_SENZA_FIRMA:-}" != 1 ]]; then
+  ota_need_minisign || exit 1
+  [[ -f "$OTA_KEY" ]] || { echo "ERRORE: chiave privata $OTA_KEY non trovata (ARFEA_OTA_KEY)" >&2; exit 1; }
+fi
 OUTPUT_DIR="${1:-$REPO_DIR/ota}"
 TARBALL_NAME="arfea-controller.tar.xz"
 
@@ -121,6 +136,9 @@ cp "$REPO_DIR/script/arfea-network-nm.sh" "$STAGING/script/"
 # Guardiano sull'host (Redmine #355): il controller lo installa in
 # /usr/local/sbin con un timer, e lo usa per il rebuild del self-update.
 cp "$REPO_DIR/script/arfea-controller-guard.sh" "$STAGING/script/"
+# Pulizia del disco: il controller la lancia sull'host a fine aggiornamento di
+# versione (--dopo-aggiornamento, Redmine #542).
+cp "$REPO_DIR/script/pulizia-post-migrazione.sh" "$STAGING/script/"
 
 # ── Pulizia file non necessari ──
 find "$STAGING" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
@@ -142,3 +160,19 @@ rm -rf "$STAGING_DIR"
 
 TARBALL_SIZE=$(du -h "$OUTPUT_DIR/$TARBALL_NAME" | cut -f1)
 echo "Tarball creato: $OUTPUT_DIR/$TARBALL_NAME ($TARBALL_SIZE)"
+
+# ── Firma (Redmine #772) ──
+VERSION=$(grep -m1 '^VERSION = ' "$REPO_DIR/arfea-controller/app/main.py" | cut -d'"' -f2)
+rm -f "$OUTPUT_DIR/$TARBALL_NAME.minisig"
+if [[ "${ARFEA_OTA_SENZA_FIRMA:-}" == 1 ]]; then
+  echo "ATTENZIONE: tarball NON firmato (ARFEA_OTA_SENZA_FIRMA=1): le centraline non lo installano" >&2
+else
+  ota_sign "$OUTPUT_DIR/$TARBALL_NAME" arfea-controller "$VERSION"
+  # La chiave che firma deve essere fra quelle del controller: se no, dalla
+  # prossima volta le centraline con questa versione rifiuterebbero le sue firme.
+  if out=$(ota_verify "$OUTPUT_DIR/$TARBALL_NAME" arfea-controller "$VERSION" "$KEYS_DIR"); then
+    echo "  $out"
+  else
+    echo "ATTENZIONE: $out: la chiave usata non e' fra quelle di app/keys (va bene solo durante una rotazione)" >&2
+  fi
+fi

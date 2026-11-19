@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import threading
 from datetime import datetime
@@ -9,7 +10,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import httpx
+import yaml
 
+from . import ota_signature
 from .models import (
     ReleaseCheckResult,
     ReleaseUpdateState,
@@ -30,6 +33,16 @@ logger = logging.getLogger(__name__)
 # come uno pseudo-servizio con questo nome. NON e' un servizio in arfea.yml: e'
 # un artefatto di dati versionato a parte (source_dir() su disco).
 HABAPP_CODE = "habapp-code"
+# Volumi da togliere dichiarati da una release (migrations/<versione>/), Redmine #773.
+REMOVE_VOLUMES = "remove_volumes.yml"
+REMOVE_SERVICES = "remove_services.yml"
+# file di log, anche ruotati o compressi: non contano per _volume_in_use
+_LOG_FILE = re.compile(r"\.log(\.\d+)?(\.gz)?$", re.IGNORECASE)
+
+# Pulizia del disco a fine aggiornamento (Redmine #542): lo script arriva col
+# tarball del controller e gira sull'host, in un'unita' systemd transitoria.
+CLEANUP_SCRIPT_REL = "arfea-controller/script/pulizia-post-migrazione.sh"   # sotto data_path
+CLEANUP_UNIT = "arfea-pulizia"
 
 
 class ReleaseManager:
@@ -40,7 +53,8 @@ class ReleaseManager:
     (target = release ``latest``) e, su richiesta esplicita (conferma utente,
     eventualmente software-per-software), applica l'aggiornamento con:
     backup -> migrazione pre -> pull -> scrittura tag -> recreate -> health-gate
-    -> migrazione post. In caso di fallimento esegue rollback dei tag immagine.
+    -> migrazione post -> pulizia del disco sull'host. In caso di fallimento
+    esegue rollback dei tag immagine.
 
     La selezione per-servizio: l'utente può scegliere QUALI software aggiornare.
     Le migrazioni (fix di versione) girano solo per un upgrade COMPLETO (nessun
@@ -99,16 +113,32 @@ class ReleaseManager:
     # Manifest
     # ------------------------------------------------------------------
 
+    def _ota_trust(self) -> ota_signature.OtaTrust:
+        return ota_signature.OtaTrust(Path(self.cfg.config.controller.data_path) / "arfea-controller")
+
     def _fetch_manifest(self) -> dict:
         url = self.cfg.config.controller.releases_url
         if not url:
             raise RuntimeError("releases_url non configurato in arfea.yml")
         resp = httpx.get(url, timeout=30, follow_redirects=True)
         resp.raise_for_status()
-        data = resp.json()
+        # Firma, latest, anti-rollback e revoche (Redmine #772): un manifest non
+        # firmato non porta immagini sull'impianto.
+        try:
+            data = self._ota_trust().verify_releases(url, resp.content)
+        except ota_signature.SignatureError as exc:
+            logger.error("releases.json rifiutato: %s", exc)
+            raise RuntimeError(f"releases.json rifiutato: {exc}") from exc
         if "releases" not in data or not isinstance(data["releases"], list):
             raise RuntimeError("Manifest non valido: manca la lista 'releases'")
         return data
+
+    def _target_digests(self, manifest: dict, latest: str) -> dict[str, str]:
+        """Digest delle immagini della release latest (campo facoltativo
+        ``digests``): con il digest l'immagine si scarica esattamente quella."""
+        rel = self._release_by_version(manifest, latest) or {}
+        digests = rel.get("digests") or {}
+        return {svc: d for svc, d in digests.items() if isinstance(d, str)}
 
     def _infer_current(self, releases: list[dict]) -> str:
         """Identifica la release corrente: la piu' recente i cui componenti
@@ -237,13 +267,132 @@ class ReleaseManager:
             f"alle versioni di adesso."
         )
 
+    def _migration_versions(self, path: list[str]) -> list[str]:
+        """Release del percorso che hanno uno script di migrazione o un
+        remove_volumes.yml, in ordine."""
+        base = self._migrations_dir()
+        return [
+            v for v in path
+            if any((base / v / name).is_file() for name in ("pre.sh", "post.sh", REMOVE_VOLUMES, REMOVE_SERVICES))
+        ]
+
     def _has_migrations(self, path: list[str]) -> bool:
-        """True se almeno una release del percorso ha uno script di migrazione."""
+        """True se almeno una release del percorso ha uno script di migrazione
+        (o un remove_volumes.yml)."""
         base = self._migrations_dir()
         return any(
-            (base / v / f"{phase}.sh").is_file()
-            for v in path for phase in ("pre", "post")
+            (base / v / name).is_file()
+            for v in path for name in ("pre.sh", "post.sh", REMOVE_VOLUMES, REMOVE_SERVICES)
         )
+
+    def _volume_removals(self, path: list[str]) -> dict[str, list[str]]:
+        """Volumi da togliere dichiarati dalle release del percorso
+        (migrations/<versione>/remove_volumes.yml: {servizio: [volume, ...]}).
+
+        Gli script di migrazione non toccano arfea.yml (il controller lo tiene in
+        memoria e al primo salvataggio li sovrascriverebbe): un volume da togliere
+        lo dichiarano qui e lo toglie il controller (Redmine #773)."""
+        out: dict[str, list[str]] = {}
+        for v in path:
+            f = self._migrations_dir() / v / REMOVE_VOLUMES
+            if not f.is_file():
+                continue
+            try:
+                data = yaml.safe_load(f.read_text()) or {}
+            except (OSError, yaml.YAMLError) as exc:
+                logger.warning("Migrazione %s: %s illeggibile: %s", v, REMOVE_VOLUMES, exc)
+                continue
+            for svc, vols in (data.items() if isinstance(data, dict) else []):
+                for vol in vols or []:
+                    out.setdefault(str(svc), [])
+                    if str(vol) not in out[str(svc)]:
+                        out[str(svc)].append(str(vol))
+        return out
+
+    def _volume_in_use(self, svc: str, volume: str) -> str:
+        """Un file di openhab/conf che nomina il percorso del volume nel container:
+        se c'e', il volume serve ancora a qualcosa scritto sull'impianto (regole
+        del cliente) e non si toglie. "" se nessuno lo nomina."""
+        parts = volume.split(":")
+        inside = parts[1] if len(parts) >= 2 else parts[0]
+        if svc != "openhab" or not inside.startswith("/"):
+            return ""
+        conf = Path(self.cfg.config.controller.data_path) / "openhab" / "conf"
+        for f in conf.rglob("*"):
+            # I log raccontano, non usano: le note di una release finiscono in un
+            # item, HABApp le scrive in conf/habapp/log/events.log, e il volume
+            # non si toglieva piu' su nessun impianto con HABApp (Redmine #773)
+            # Cartelle e file nascosti (.deleted, .git, ...) non sono config in uso:
+            # su un impianto lo bloccava conf/.deleted/scripts/...sh.1 (#763)
+            rel = f.relative_to(conf)
+            if (any(p.lower() in ("log", "logs") for p in rel.parts[:-1]) or _LOG_FILE.search(f.name)
+                    or any(p.startswith(".") for p in rel.parts)):
+                continue
+            try:
+                if f.is_file() and f.stat().st_size < 2 * 1024 * 1024 and inside in f.read_text(errors="ignore"):
+                    return str(rel)
+            except OSError:
+                continue
+        return ""
+
+    def _service_removals(self, path: list[str]) -> list[str]:
+        """Servizi da togliere dichiarati dalle release del percorso
+        (migrations/<versione>/remove_services.yml: una lista di nomi)."""
+        out: list[str] = []
+        for v in path:
+            f = self._migrations_dir() / v / REMOVE_SERVICES
+            if not f.is_file():
+                continue
+            try:
+                data = yaml.safe_load(f.read_text()) or []
+            except (OSError, yaml.YAMLError) as exc:
+                logger.warning("Migrazione %s: %s illeggibile: %s", v, REMOVE_SERVICES, exc)
+                continue
+            for name in (data if isinstance(data, list) else []):
+                if str(name) not in out:
+                    out.append(str(name))
+        return out
+
+    def _apply_service_removals(self, path: list[str]) -> list[str]:
+        """Ferma e cancella il container dei servizi dichiarati, li toglie da
+        arfea.yml e prova a togliere l'immagine. Un servizio core non si tocca;
+        se il container non si ferma, il servizio resta in arfea.yml (meglio un
+        servizio ancora gestito che un container orfano). Ritorna i tolti."""
+        removed: list[str] = []
+        for name in self._service_removals(path):
+            svc = self.cfg.config.services.get(name)
+            if svc is None:
+                continue
+            if svc.core:
+                logger.warning("Servizio '%s' non tolto: e' core", name)
+                continue
+            image = svc.image
+            res = self.docker.stop_service(name)
+            if not res.success:
+                logger.warning("Servizio '%s' non tolto: il container non si ferma (%s)", name, res.message)
+                continue
+            self.cfg.remove_service(name)
+            try:
+                self.docker.client.images.remove(image)
+            except Exception:
+                pass   # usata da altro o gia' assente: resta, non e' un errore
+            removed.append(name)
+        return removed
+
+    def _apply_volume_removals(self, path: list[str]) -> list[str]:
+        """Toglie da arfea.yml i volumi dichiarati. Ritorna i servizi cambiati,
+        da ricreare. Un volume ancora nominato in openhab/conf resta, con l'avviso."""
+        changed: list[str] = []
+        for svc, vols in self._volume_removals(path).items():
+            for vol in vols:
+                used = self._volume_in_use(svc, vol)
+                if used:
+                    logger.warning("Volume %s di '%s' non tolto: lo nomina openhab/conf/%s "
+                                   "(togliere a mano dopo aver sistemato quel file)", vol, svc, used)
+                    continue
+                if self.cfg.remove_service_volume(svc, vol) and svc not in changed:
+                    changed.append(svc)
+        return changed
 
     # ------------------------------------------------------------------
     # Check (non distruttivo)
@@ -301,12 +450,18 @@ class ReleaseManager:
             if rel and rel.get("notes"):
                 notes_parts.append(f"{v}: {rel['notes']}")
 
+        # Una release puo' portare solo migrazioni (la 2026.11.01 toglie un volume
+        # e basta): senza software nuovo prima non si proponeva, e il segno di
+        # release restava indietro per sempre (Redmine #773). Anche un segno
+        # indietro senza niente da fare si propone: l'apply lo fa solo avanzare.
+        migrations = self._migration_versions(path)
         return ReleaseCheckResult(
-            update_available=bool(services_diff),
+            update_available=bool(services_diff) or bool(path),
             current_release=current,
             latest_release=latest,
             path=path,
             services=services_diff,
+            migrations=migrations,
             notes="\n".join(notes_parts),
         )
 
@@ -430,7 +585,9 @@ class ReleaseManager:
             started_at=self.status.started_at or datetime.now(),
         )
 
-        if not pending and not apply_code and not idle:
+        # Niente da fare solo se anche il percorso e' vuoto: una release di sole
+        # migrazioni, o un segno di release indietro, vanno avanti (Redmine #773)
+        if not pending and not apply_code and not idle and not path:
             self.status.state = ReleaseUpdateState.COMPLETED
             self.status.message = "Nessun aggiornamento da applicare"
             self.status.completed_at = datetime.now()
@@ -463,9 +620,10 @@ class ReleaseManager:
 
         migrate = full_upgrade and bool(path)
         if not pending and not apply_code and not (migrate and self._has_migrations(path)):
-            # Cambiano solo i tag dei servizi spenti: si scrivono e basta. Il
-            # backup fermerebbe l'impianto per niente, e non c'e' nulla da
-            # scaricare ne' da riavviare.
+            # Cambiano solo i tag dei servizi spenti, o non cambia niente e il
+            # segno di release e' solo indietro: si scrive e basta. Il backup
+            # fermerebbe l'impianto per niente, e non c'e' nulla da scaricare
+            # ne' da riavviare.
             self.cfg.set_service_images(idle)
             logger.info("Tag dei servizi spenti aggiornati: %s", idle)
             return self._complete(latest, target_images, target_code, list(idle))
@@ -514,9 +672,15 @@ class ReleaseManager:
             # 2) pull (fail-fast prima di toccare i container), solo dei servizi
             # accesi: gli spenti scaricheranno la loro quando vengono accesi
             self.status.state = ReleaseUpdateState.PULLING
+            digests = self._target_digests(manifest, latest)
             for svc, img in pending.items():
                 self.status.step = svc
                 self.status.message = f"Scaricamento della nuova versione di {svc}..."
+                if digests.get(svc):
+                    # Per digest (firmato in releases.json): l'immagine provata,
+                    # anche se qualcuno ha ripubblicato lo stesso tag (#772).
+                    ota_signature.pull_pinned(self.docker.client, img, digests[svc])
+                    continue
                 res = self.docker.pull_image(img)
                 if not res.success:
                     raise RuntimeError(res.message)
@@ -539,6 +703,14 @@ class ReleaseManager:
             # 3) scrittura chirurgica dei soli tag in arfea.yml (spenti compresi)
             if pending or idle:
                 self.cfg.set_service_images({**pending, **idle})
+            # 3a) servizi tolti dalle release (remove_services.yml: samba, 2026.11.02)
+            if migrate:
+                gone = self._apply_service_removals(path)
+                if gone:
+                    logger.warning("Servizi tolti dalla release: %s", ", ".join(gone))
+            # 3b) volumi tolti dalle release (remove_volumes.yml, Redmine #773):
+            # il servizio cambiato va ricreato, anche senza tag nuovo
+            volume_changed = self._apply_volume_removals(path) if migrate else []
 
             # 4) recreate + health-gate. Se ho installato codice ma habapp non e' tra
             # i servizi con tag nuovo (bump di solo codice), va comunque ricreato per
@@ -546,14 +718,17 @@ class ReleaseManager:
             recreate_targets = list(pending.keys())
             if code_installed and self._habapp_enabled() and "habapp" not in recreate_targets:
                 recreate_targets.append("habapp")
+            for svc in volume_changed:
+                if svc not in recreate_targets:
+                    recreate_targets.append(svc)
             self.status.state = ReleaseUpdateState.RECREATING
             self.status.step = ""
             if "openhab" in recreate_targets:
                 # Chi guarda il widget di OpenHAB sta per perdere la pagina: che lo
                 # sappia prima, invece di vederla sparire (Redmine #197).
                 self.status.message = (
-                    "Riavvio di OpenHAB con la nuova versione: la pagina torna "
-                    "disponibile fra qualche minuto e riprende da qui"
+                    "Riavvio di OpenHAB: la pagina torna disponibile fra "
+                    "qualche minuto e riprende da qui"
                 )
             else:
                 self.status.message = "Riavvio dei servizi aggiornati..."
@@ -580,7 +755,35 @@ class ReleaseManager:
             return self.status
 
         applied = list(pending) + list(idle) + ([HABAPP_CODE] if code_installed else [])
-        return self._complete(latest, target_images, target_code, applied, backup_note)
+        status = self._complete(latest, target_images, target_code, applied, backup_note)
+        if pending:
+            self._launch_cleanup()
+        return status
+
+    def _launch_cleanup(self) -> None:
+        """Dopo un aggiornamento restano le immagini vecchie dei servizi aggiornati
+        e, se cambia OpenHAB, la copia tar dell'userdata che la sua immagine scrive
+        in userdata/backup (300-620 MB): le toglie pulizia-post-migrazione.sh
+        --dopo-aggiornamento (Redmine #542), con cache, kernel vecchi e journal.
+        Gira sull'host fuori dal container: aspetta lui che OpenHAB sia sano, e un
+        riavvio del controller non la interrompe. Il log: journalctl -u arfea-pulizia."""
+        script = os.path.join(self.cfg.config.controller.data_path, CLEANUP_SCRIPT_REL)
+        if not os.path.isfile(script):
+            logger.warning("Pulizia dopo l'aggiornamento saltata: manca %s", script)
+            return
+        try:
+            res = subprocess.run(
+                ["nsenter", "-t", "1", "-m", "--", "systemd-run", f"--unit={CLEANUP_UNIT}",
+                 "--collect", "--quiet", "/bin/bash", script, "--apply", "--dopo-aggiornamento"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Pulizia dopo l'aggiornamento non avviata: %s", exc)
+            return
+        if res.returncode != 0:
+            logger.warning("Pulizia dopo l'aggiornamento non avviata: %s", res.stderr.strip())
+        else:
+            logger.info("Pulizia del disco avviata sull'host (journalctl -u %s)", CLEANUP_UNIT)
 
     def _complete(
         self,

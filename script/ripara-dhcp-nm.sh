@@ -73,6 +73,15 @@ RES=/run/arfea-dhcp-nm.esito        # "ok|..." o "indietro|...", lo scrive l'uni
 RLOG=/run/arfea-dhcp-nm.log
 log() { echo "   $*"; }
 esito() { echo "ESITO|$1|$2"; exit 0; }
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando).
+# Dal 1.9.0 il controller la vuole anche da 127.0.0.1 (Redmine #765); uno piu'
+# vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
 
 # ---- dopo l'apply: l'esito dello scambio
 if [[ $MODE == verifica ]]; then
@@ -133,7 +142,7 @@ stato="client DHCP interno"; [[ $backend == dhclient ]] && stato="dhclient confi
 
 # ---- apply
 b=$(for p in system/update/status system/releases/status backup/status; do
-      curl -s -m 5 "http://127.0.0.1:8888/api/$p" </dev/null; echo
+      curl -K <(ctrl_auth) -s -m 5 "http://127.0.0.1:8888/api/$p" </dev/null; echo
     done | grep -oE '"state" *: *"(downloading|installing|rebuilding|starting|backup|awaiting_decision|migrating_pre|pulling|recreating|waiting_healthy|migrating_post|stopping_containers|creating_archive|uploading|restarting_containers)"' | head -1)
 [[ -n "$b" ]] && esito "$stato" "NON fatto: il controller e' occupato ($b), rilanciare dopo"
 systemctl is-active -q "$UNIT" && esito "$stato" "scambio gia' in corso"

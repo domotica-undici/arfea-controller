@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -13,7 +16,6 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 import httpx
 import yaml
@@ -25,12 +27,13 @@ from fastapi.staticfiles import StaticFiles
 from .addons import manager as addons_kar_manager
 from .backup import BackupManager
 from .config import ConfigManager
-from .docker_manager import DockerManager, _host_root
-from .download_links import DownloadLinks
+from .docker_manager import DockerManager, _host_root, _OH_ADMIN_USER as _OH_ADMIN
 from .habapp_manager import HABAppManager, last_provision as habapp_last_provision
 from .host_network import HostNetworkManager, ap_lan_conflict
+from .lan_guard import LanGuard
 from .release_manager import ReleaseManager
-from . import heal, ota_install, semantic_cards
+from . import heal, ota_install, ota_signature, semantic_cards
+from .vpn_cert import VpnCertWatch
 from .models import (
     AccessPointUpdate,
     AddonsKarStatus,
@@ -51,6 +54,8 @@ from .models import (
     SelfUpdateStatus,
     SerialDevice,
     ServiceDevicesUpdate,
+    ServiceLanAccessUpdate,
+    ServiceLanOpen,
     ServiceStatus,
     SystemInfo,
     WifiConnectRequest,
@@ -574,7 +579,89 @@ logger = logging.getLogger(__name__)
 #          prendeva piu' un lease: un impianto e' rimasto 15 giorni fuori rete
 #          (Redmine #537). Sulle C4 con Ubuntu 20.04 il client e' gia' dhclient
 #          (script/ripara-dhcp-nm.sh): questa e' la rete di sicurezza.
-VERSION = "1.8.26"
+#   1.8.27 A fine aggiornamento di versione il controller lancia sull'host
+#          pulizia-post-migrazione.sh --dopo-aggiornamento (unita' transitoria
+#          arfea-pulizia, ora nel tarball): aspetta OpenHAB sano e toglie le
+#          immagini vecchie, la copia tar dell'userdata che OpenHAB scrive a ogni
+#          cambio di versione (300-620 MB), cache, kernel vecchi e journal. Il
+#          backup pre-migrazione e la execpipe restano alla pulizia a mano
+#          (Redmine #542).
+#   1.9.0  SICUREZZA. La API key serve a OGNI connessione: niente piu' sorgenti
+#          fidate (localhost, reti docker, VPN). Via IPv6 docker-proxy faceva
+#          arrivare la LAN da una rete docker, cioe' senza chiave (#765), e un
+#          sito aperto da un tecnico in VPN poteva chiamare la flotta (#768).
+#          Seconda chiave openhab_api_key per le regole JS di OpenHAB, valida
+#          solo per le azioni del widget (_OPENHAB_ROUTES) e scritta in
+#          userdata/arfea/controller-api-key (#766). Chiavi vuote o col
+#          segnaposto generate all'avvio; health risponde solo "ok". Backup:
+#          si ripristina solo l'ultimo della centralina, niente nome libero,
+#          niente WebDAV, archivio controllato prima di fermare l'impianto e
+#          arfea-controller/ lasciata com'e'; il download (link a tempo, #302)
+#          e' tolto. Device ammessi solo seriali e /dev/net/tun; cambiando
+#          l'host del WebDAV la password va rimandata (#767). Gli script
+#          sull'host passano la chiave con curl -K.
+#   1.9.1  SICUREZZA. Le interfacce dei servizi accessori (zwave-js-ui e il suo
+#          websocket, zigbee2mqtt, node-red, otbr) si raggiungono solo da VPN,
+#          host e container: catene ARFEA-LAN (da DOCKER-USER) e ARFEA-LAN-IN
+#          (da INPUT), IPv4 e IPv6, controllate ogni minuto; porte pubblicate solo
+#          in IPv4; eccezione lan_access per servizio e apertura temporanea dalla
+#          Web UI; mosquitto aperto in LAN resta com'era, con l'avviso se e'
+#          senza password e i client LAN visti (#769). Compose col NET_ADMIN.
+#          Avviso sotto i 60 giorni dalla scadenza del certificato VPN (#782).
+#          Con la chiave di OpenHAB linphone chiama solo il numero configurato.
+#          cont-init.d di root e linphone.env letto senza eseguirlo; una release
+#          puo' togliere volumi (remove_volumes.yml): la 2026.11.01 toglie
+#          /etc/openvpn da OpenHAB (#773). Token admin di OpenHAB riusato da un
+#          file 0600, passato a curl da file, i vecchi revocati; config.yml di
+#          HABApp a 0600 (#774). esc() su tutti i dati della Web UI (#775).
+#   1.9.2  Firma dell'OTA e backup cifrati (Redmine #771, #772). Tarball del
+#          controller, releases.json e codice HABApp si installano solo con una
+#          firma minisign valida (app/keys/ota-*.pub, trusted comment con la
+#          versione, releases.json che non torna indietro, revoca solo dalla
+#          chiave di emergenza); immagini per digest se la release li ha. I
+#          backup sono solo .tar.gz.age (age: chiavi aziendali + chiave della
+#          centralina per il ripristino), mai in chiaro su disco. minisign e age
+#          nell'immagine. La verifica vale dal giro dopo: questa versione la
+#          installa ancora il codice che non verifica.
+#   1.9.3  Una release di sole migrazioni (pre/post o remove_volumes, senza
+#          software nuovo: la 2026.11.01) si propone e si applica: prima check
+#          diceva "niente da aggiornare", apply usciva subito, la migrazione non
+#          girava e il segno di release restava indietro. Anche un segno di
+#          release indietro senza niente da fare si propone e l'apply lo fa solo
+#          avanzare. check dice quali release hanno migrazioni; la Web UI le
+#          mostra con un messaggio di conferma giusto. Il controllo "volume
+#          ancora nominato in openhab/conf" salta i log: le note della release
+#          finivano in conf/habapp/log/events.log e il volume restava (#773).
+#   1.9.4  Firewall: in ARFEA-LAN-IN (saltata da INPUT) niente conntrack ma
+#          --syn: col kernel 4.9 delle ODROID-C4 e ip6tables su nf_tables il
+#          salto IPv6 da INPUT era rifiutato (Invalid argument) e le porte del
+#          docker-proxy restavano aperte in IPv6 (#769). Samba tolto: fuori dal
+#          template e da lan_guard; le release possono togliere servizi
+#          (remove_services.yml: container fermato e cancellato, servizio tolto
+#          da arfea.yml, immagine tolta), la 2026.11.02 toglie samba (#763).
+#   1.9.5  Il controllo "volume ancora nominato in openhab/conf" salta anche
+#          cartelle e file nascosti: un vecchio conf/.deleted/scripts/... teneva
+#          /etc/openvpn montato in OpenHAB (#763).
+#   1.9.6  Firme dell'OTA: tre tentativi di download, e «assente sul server» solo
+#          per un 404; prima un errore di rete di un momento fermava il controllo
+#          delle release con quel messaggio (#801).
+#   1.9.7  Interfacce solo VPN: se il kernel non carica REJECT (kernel aggiornato
+#          e non riavviato, moduli di quello in uso spariti dal disco) le porte
+#          si chiudono con DROP; prima le regole non entravano e restava tutto
+#          aperto. L'errore mostra la causa, non la riga «Try ... --help». Col
+#          kernel 4.9 e nf_tables il salto da INPUT si mette verso la catena
+#          vuota, prima delle regole (con i match xt dentro il kernel lo
+#          rifiuta), e si rimette il salto FORWARD -> DOCKER-USER se Docker non
+#          ha potuto rimetterlo (#805). Self-update: l'esito di systemd-run si
+#          controlla; una versione nuova trovata all'avvio mentre gira ancora
+#          l'aggiornamento di prima si fa quando quello finisce, con l'avvio
+#          normale nel frattempo. Prima il controller restava fermo a meta'
+#          avvio, senza firewall ne' watchdog (#811).
+#   1.9.8  config.yml di HABApp scritto dal vecchio HABApp (client_id, topic
+#          MQTT con la QoS vuota): HABApp 26 lo rifiuta e resta in riavvio
+#          continuo, la 25.12 lo convertiva da sola in memoria. Lo converte il
+#          controller, nel provisioning e all'avvio, con una copia .bak (#828).
+VERSION = "1.9.8"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -584,6 +671,9 @@ backup_manager: BackupManager
 release_manager: ReleaseManager
 habapp_manager: HABAppManager
 host_network: HostNetworkManager
+lan_guard: LanGuard
+# Scadenza dei certificati della VPN (Redmine #782): si legge una volta al giorno.
+vpn_cert_watch = VpnCertWatch()
 
 HOST_PROC = "/host/proc"
 
@@ -626,7 +716,7 @@ def _restore_config_if_missing(config_path: str) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global config_manager, docker_manager, backup_manager, release_manager, habapp_manager, host_network
+    global config_manager, docker_manager, backup_manager, release_manager, habapp_manager, host_network, lan_guard
 
     config_path = os.environ.get("CONFIG_PATH", "/data/arfea.yml")
 
@@ -643,6 +733,10 @@ async def lifespan(app: FastAPI):
     # mai restare vuoto (Redmine #192). Vedi ConfigManager.ensure_release_schema.
     config_manager.ensure_release_schema()
 
+    # Chiavi API (Redmine #765, #766): dal 1.9.0 servono a ogni connessione, e
+    # una chiave vuota o col segnaposto non deve lasciare fuori tutti.
+    config_manager.ensure_api_keys()
+
     # Aggiorna il backup off-config dopo un load riuscito
     _backup_config(config_path)
 
@@ -651,6 +745,7 @@ async def lifespan(app: FastAPI):
     habapp_manager = HABAppManager(config_manager, docker_manager)
     release_manager = ReleaseManager(config_manager, docker_manager, backup_manager, habapp_manager)
     host_network = HostNetworkManager(config_manager)
+    lan_guard = LanGuard(config_manager, docker_manager)
 
     # Esito dell'eventuale aggiornamento avviato dal controller precedente
     _load_update_status()
@@ -671,12 +766,28 @@ async def lifespan(app: FastAPI):
     # #275): la start qui sotto non ricrea un mosquitto gia' esistente.
     docker_manager.ensure_mosquitto_persistence()
 
+    # Script di avvio di OpenHAB di root prima che OpenHAB riparta (Redmine #773).
+    try:
+        if _secure_cont_init():
+            heal.record(config_manager, "openhab", "cont-init.d riportata a root: "
+                        "l'utente openhab non puo' piu' riscrivere gli script di avvio")
+    except Exception as exc:
+        logger.warning("cont-init.d non sistemata: %s", exc)
+
     # Config dei servizi rotte dalle migrazioni (Redmine #335): prima dell'avvio,
     # cosi' un container che manca nasce gia' con la config giusta.
     try:
         heal.repair_configs(config_manager, docker_manager)
     except Exception as exc:
         logger.warning("Riparazioni delle config fallite: %s", exc)
+
+    # Interfacce dei servizi accessori solo dalla VPN (Redmine #769): le regole
+    # si scrivono prima di avviare i servizi, cosi' le porte non restano aperte
+    # alla LAN nemmeno per un attimo.
+    try:
+        lan_guard.apply("avvio del controller")
+    except Exception as exc:
+        logger.warning("Interfacce solo VPN: regole non applicate all'avvio: %s", exc)
 
     logger.info("Starting all enabled services...")
     results = docker_manager.start_all_enabled()
@@ -714,6 +825,11 @@ async def lifespan(app: FastAPI):
         logger.warning("Password access point non generata: %s", exc)
     host_network.start()
 
+    # Regole delle interfacce controllate ogni minuto (Docker, ufw o un reload
+    # del firewall le possono togliere) e scadenza dei certificati VPN (#782).
+    lan_guard.start()
+    vpn_cert_watch.start()
+
     logger.info("ARFEA Controller ready")
     yield
 
@@ -723,8 +839,19 @@ def _startup_background() -> None:
         _fix_openhab_conf_owner()
     except Exception as exc:
         logger.warning("Controllo owner di openhab/conf fallito: %s", exc)
+    _ensure_openhab_key_file()
     _maybe_import_ui()
     _heal_habapp()
+    # config.yml di HABApp e le sue copie col token in chiaro: 0600 (Redmine #774).
+    try:
+        habapp_manager.secure_config_files()
+    except Exception as exc:
+        logger.warning("HABApp: permessi di config.yml non sistemati: %s", exc)
+    # Token admin coniati in passato e non piu' usati (Redmine #774).
+    try:
+        _revoke_old_oh_tokens()
+    except Exception as exc:
+        logger.warning("Revoca dei token vecchi di OpenHAB fallita: %s", exc)
     _semantic_cards_loop()
 
 
@@ -743,6 +870,16 @@ def _heal_habapp() -> None:
     svc = config_manager.config.services.get("habapp")
     if svc is None or not svc.enabled:
         return
+
+    # config.yml del vecchio HABApp, che HABApp 26 rifiuta: resta in riavvio
+    # continuo (Redmine #828). Non serve OpenHAB, quindi prima dell'attesa.
+    format_fixed = ""
+    try:
+        format_fixed = habapp_manager.upgrade_config_format()
+        if format_fixed:
+            heal.record(config_manager, "habapp", format_fixed)
+    except OSError as exc:
+        logger.warning("HABApp: formato di config.yml non aggiornato: %s", exc)
 
     # url di OpenHAB che dal container non risponde (Redmine #330): la prova
     # dall'interno del container vuole OpenHAB su.
@@ -787,6 +924,11 @@ def _heal_habapp() -> None:
         res = docker_manager.recreate_service("habapp")
         logger.info("HABApp: url di OpenHAB corretto, %s", res.message)
         return
+    elif format_fixed:
+        # Il file e' montato: basta ripartire, anche dal riavvio continuo.
+        res = docker_manager.restart_service("habapp")
+        logger.info("HABApp: config.yml aggiornato, %s", res.message)
+        return
     else:
         return
 
@@ -828,25 +970,6 @@ def _is_private_ip(ip_str: str) -> bool:
         return False
 
 
-def _is_trusted(ip_str: str) -> bool:
-    """Trusted sources that don't need API key:
-    - Loopback (127.x.x.x, ::1)
-    - Docker bridge networks (172.16.0.0/12)
-    - VPN networks (10.0.0.0/8, 11.0.0.0/8)
-    """
-    try:
-        addr = ipaddress.ip_address(ip_str)
-        return (
-            addr in ipaddress.ip_network("127.0.0.0/8")
-            or addr == ipaddress.ip_address("::1")
-            or addr in ipaddress.ip_network("172.16.0.0/12")
-            or addr in ipaddress.ip_network("10.0.0.0/8")
-            or addr in ipaddress.ip_network("11.0.0.0/8")
-        )
-    except ValueError:
-        return False
-
-
 app = FastAPI(title="ARFEA Controller", version=VERSION, lifespan=lifespan)
 
 
@@ -862,40 +985,84 @@ def serve_ui(request: Request):
 # Security: API Key + LAN restriction
 # ---------------------------------------------------------------------------
 
+# Le sole rotte che la chiave di OpenHAB apre: quelle che chiamano le regole di
+# skeleton-openhab/conf/automation/js/arfea_controller.js (Redmine #766). Si
+# confronta la rotta che FastAPI ha riconosciuto, non l'URL: un nome di servizio
+# come "openhab/recreate?" porta alla rotta di recreate, che qui non c'e'.
+# Chi prende OpenHAB puo' fare quello che fa il widget (riavvio, VPN, ultimo
+# backup, aggiornamenti certificati, servizi), non cambiare arfea.yml, device,
+# rete o WebDAV.
+_OPENHAB_ROUTES = frozenset({
+    ("GET", "/api/services"),
+    ("GET", "/api/services/{name}"),
+    ("POST", "/api/services/{name}/start"),
+    ("POST", "/api/services/{name}/restart"),
+    ("PUT", "/api/services/{name}/enable"),
+    ("PUT", "/api/services/{name}/disable"),
+    ("GET", "/api/system/info"),
+    ("GET", "/api/system/network"),
+    ("GET", "/api/system/vpn"),
+    ("POST", "/api/system/vpn/start"),
+    ("POST", "/api/system/vpn/stop"),
+    ("POST", "/api/system/reboot"),
+    ("POST", "/api/system/update"),
+    ("GET", "/api/system/releases/check"),
+    ("GET", "/api/system/releases/status"),
+    ("POST", "/api/system/releases/apply"),
+    ("POST", "/api/system/releases/decision"),
+    ("GET", "/api/backup/status"),
+    ("GET", "/api/backup/list"),
+    ("POST", "/api/backup/run"),
+    ("POST", "/api/backup/restore"),
+    ("GET", "/api/linphone/status"),
+    ("POST", "/api/linphone/call"),
+})
+
+
+def _key_matches(given: str, expected: str) -> bool:
+    """Confronto a tempo costante; una chiave vuota non combacia mai."""
+    if not given or not expected:
+        return False
+    return hmac.compare_digest(given.encode(), expected.encode())
+
+
 async def verify_api_key(request: Request, api_key: str = Depends(api_key_header)):
-    """Access control:
-    - localhost (OpenHAB, same host): full access, no API key needed
-    - LAN (private IP): requires API key
-    - External: blocked
+    """Controllo d'accesso (Redmine #765, #766):
+    - la chiave serve a OGNI connessione: niente sorgenti fidate, ne' localhost,
+      ne' reti docker, ne' VPN. Prima chi arrivava da 172.16/12 entrava senza
+      chiave, e via IPv6 docker-proxy faceva arrivare da li' tutta la LAN;
+    - ``api_key`` apre tutta l'API, ``openhab_api_key`` solo _OPENHAB_ROUTES;
+    - gli IP pubblici restano bloccati anche con la chiave giusta.
     """
     client_ip = request.client.host if request.client else ""
-
-    # Block non-private IPs entirely
     if not _is_private_ip(client_ip):
         raise HTTPException(403, "Access denied: LAN only")
 
-    # Trusted sources: localhost, Docker bridge, VPN
-    if _is_trusted(client_ip):
+    ctrl = config_manager.config.controller
+    if _key_matches(api_key or "", ctrl.api_key):
+        request.state.key_scope = "full"
         return
-
-    # LAN requires API key
-    configured_key = config_manager.config.controller.api_key
-    if not configured_key:
-        return  # No API key configured, allow all LAN
-    if api_key != configured_key:
-        raise HTTPException(401, "Invalid or missing API key")
+    if _key_matches(api_key or "", ctrl.openhab_api_key):
+        route = request.scope.get("route")
+        if (request.method, getattr(route, "path", "")) in _OPENHAB_ROUTES:
+            # Le rotte che con la chiave di OpenHAB fanno meno (linphone: solo i
+            # numeri configurati) lo leggono da qui.
+            request.state.key_scope = "openhab"
+            return
+        raise HTTPException(403, "La chiave di OpenHAB vale solo per le azioni del widget")
+    # Un attimo di attesa rende lenti i tentativi a ripetizione.
+    await asyncio.sleep(0.5)
+    raise HTTPException(401, "Invalid or missing API key")
 
 
 # ---------------------------------------------------------------------------
-# Health (no auth - used by Docker healthcheck)
+# Health (senza chiave: la usano l'healthcheck di Docker e il guardiano)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/health")
 def health():
-    return {
-        "status": "ok",
-        "managed_services": len(config_manager.config.services),
-    }
+    """Solo «sono vivo»: e' l'unica rotta senza chiave, e non dice altro."""
+    return {"status": "ok"}
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1127,8 @@ def set_service_devices(name: str, body: ServiceDevicesUpdate):
         saved = config_manager.set_service_devices(name, body.devices)
     except KeyError:
         raise HTTPException(404, f"Service '{name}' not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
     status = docker_manager.get_service_status(name)
     if status.state.value == "running":
@@ -975,6 +1144,59 @@ def set_service_devices(name: str, body: ServiceDevicesUpdate):
         message=f"Device salvati ({len(saved)}); si applicheranno all'avvio di '{name}'",
         details={"devices": saved},
     )
+
+
+# ---------------------------------------------------------------------------
+# Interfacce dei servizi accessori solo dalla VPN (Redmine #769, lan_guard.py)
+# Tutte con la chiave completa: la chiave di OpenHAB non le apre.
+# ---------------------------------------------------------------------------
+
+@app.get("/api/system/lan-guard", dependencies=[Depends(verify_api_key)])
+def get_lan_guard():
+    """Stato delle regole, servizio per servizio (aperto in LAN o solo VPN), e
+    mosquitto: aperto in LAN, senza password, client LAN visti nelle 24 ore."""
+    return {**lan_guard.snapshot(), "mqtt": lan_guard.mqtt_exposure()}
+
+
+@app.put("/api/services/{name}/lan-access", response_model=OperationResponse,
+         dependencies=[Depends(verify_api_key)])
+def set_service_lan_access(name: str, body: ServiceLanAccessUpdate):
+    """Eccezione per servizio in arfea.yml: true aperto in LAN, false solo VPN,
+    null il default. Vale subito, senza ricreare il container."""
+    try:
+        value = config_manager.set_service_lan_access(name, body.lan_access)
+    except KeyError:
+        raise HTTPException(404, f"Service '{name}' not found")
+    ok = lan_guard.apply(f"lan_access di {name}")
+    what = {True: "aperto in LAN", False: "solo VPN", None: "come da default"}[value]
+    return OperationResponse(success=ok, message=f"'{name}': {what}"
+                             + ("" if ok else f" (regole non applicate: {lan_guard.status.get('error')})"))
+
+
+@app.post("/api/services/{name}/lan-open", response_model=OperationResponse,
+          dependencies=[Depends(verify_api_key)])
+def open_service_lan(name: str, body: ServiceLanOpen):
+    """Apre in LAN l'interfaccia di un servizio per un tempo limitato (es. un
+    tecnico sul posto senza VPN). Scade da sola."""
+    try:
+        until = lan_guard.open_temporarily(name, body.minutes)
+    except KeyError:
+        raise HTTPException(404, f"Service '{name}' not found")
+    when = time.strftime("%H:%M", time.localtime(until))
+    ok = not lan_guard.status.get("error")
+    return OperationResponse(success=ok, message=f"'{name}' aperto in LAN fino alle {when}",
+                             details={"open_until": until})
+
+
+@app.post("/api/services/{name}/lan-close", response_model=OperationResponse,
+          dependencies=[Depends(verify_api_key)])
+def close_service_lan(name: str):
+    """Chiude subito un'apertura temporanea in LAN."""
+    if name not in config_manager.config.services:
+        raise HTTPException(404, f"Service '{name}' not found")
+    lan_guard.close(name)
+    return OperationResponse(success=not lan_guard.status.get("error"),
+                             message=f"'{name}': apertura temporanea chiusa")
 
 
 @app.get("/api/system/serial-devices", response_model=list[SerialDevice], dependencies=[Depends(verify_api_key)])
@@ -1186,9 +1408,21 @@ def _is_vpn_active() -> bool:
 
 @app.get("/api/system/vpn", dependencies=[Depends(verify_api_key)])
 def get_vpn_status():
-    """Check if VPN is active by looking for tun0/wg0 in the host's routing table."""
+    """Check if VPN is active by looking for tun0/wg0 in the host's routing table.
+
+    cert_days: giorni alla scadenza del primo certificato della VPN (client o
+    CA), None se non si legge; cert_warning sotto i 60 giorni (Redmine #782).
+    La regola di OpenHAB lo mette nell'item arfea_vpn_cert_days."""
     active = _is_vpn_active()
-    return {"active": active, "state": "active" if active else "inactive"}
+    certs = vpn_cert_watch.get()
+    return {"active": active, "state": "active" if active else "inactive",
+            "cert_days": certs.get("min_days_left"), "cert_warning": bool(certs.get("warning"))}
+
+
+@app.get("/api/system/vpn/certificates", dependencies=[Depends(verify_api_key)])
+def get_vpn_certificates(refresh: bool = False):
+    """Certificati della VPN con la scadenza (Redmine #782). Solo lettura."""
+    return vpn_cert_watch.refresh() if refresh else vpn_cert_watch.get()
 
 
 @app.post("/api/system/vpn/start", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
@@ -1471,15 +1705,17 @@ def _deploy_openhab_files(skeleton_dir: Path) -> None:
             if ota_install.atomic_copy(src_file, dst_file, OH_UID, OH_GID):
                 logger.info("OpenHAB updated: conf/%s", relative)
 
-    # cont-init.d/ → /opt/docker_store/openhab/cont-init.d/
+    # cont-init.d/ → /opt/docker_store/openhab/cont-init.d/, di root (Redmine #773):
+    # l'entrypoint di OpenHAB esegue questi script da root, quindi l'utente
+    # openhab non deve poterli scrivere.
     skeleton_init = skeleton_dir / "cont-init.d"
     if skeleton_init.is_dir():
         openhab_init = openhab_base / "cont-init.d"
-        _mkdirs_owned(openhab_init, OH_UID, OH_GID)
+        _mkdirs_owned(openhab_init, 0, 0)
         for src_file in skeleton_init.iterdir():
             if src_file.is_file():
                 dst_file = openhab_init / src_file.name
-                if ota_install.atomic_copy(src_file, dst_file, OH_UID, OH_GID, 0o755):
+                if ota_install.atomic_copy(src_file, dst_file, 0, 0, 0o755):
                     logger.info("OpenHAB updated: cont-init.d/%s", src_file.name)
 
 
@@ -1496,6 +1732,82 @@ def _mkdirs_owned(path: Path, uid: int, gid: int) -> None:
     for d in reversed(missing):
         d.mkdir(exist_ok=True)
         os.chown(d, uid, gid)
+
+
+# File con la chiave limitata che leggono le regole JS (Redmine #766). Sta in
+# userdata e non in conf: conf e' condivisa da Samba dove e' acceso e la
+# modificano i tecnici, userdata no. Nel container: /openhab/userdata/arfea/.
+OPENHAB_KEY_FILE = Path("openhab/userdata/arfea/controller-api-key")
+
+
+def _ensure_openhab_key_file() -> None:
+    """Scrive la chiave di OpenHAB nel file che leggono le regole JS: 9001:9001,
+    0600, passando da un file nascosto e un rename, solo se cambia.
+
+    Mai prima che OpenHAB abbia popolato la userdata: l'immagine la riempie solo
+    se e' vuota, e una cartella creata qui prima del primo avvio lascerebbe
+    OpenHAB senza userdata. Per questo si riprova a ogni giro del ciclo in
+    background, finche' userdata/etc non c'e'."""
+    key = config_manager.config.controller.openhab_api_key
+    if not key:
+        return
+    data_path = Path(config_manager.config.controller.data_path)
+    userdata = data_path / "openhab" / "userdata"
+    if not (userdata / "etc").is_dir():
+        return
+    path = data_path / OPENHAB_KEY_FILE
+    try:
+        if path.is_file() and path.read_text() == key:
+            st = path.stat()
+            if (st.st_uid, st.st_gid, st.st_mode & 0o777) == (9001, 9001, 0o600):
+                return
+        _mkdirs_owned(path.parent, 9001, 9001)
+        path.parent.chmod(0o700)
+        tmp = path.with_name(f".{path.name}.arfea-new")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chown(tmp, 9001, 9001)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        logger.info("Chiave del controller per OpenHAB scritta in %s", OPENHAB_KEY_FILE)
+    except OSError as exc:
+        logger.warning("Chiave per OpenHAB non scritta in %s: %s", OPENHAB_KEY_FILE, exc)
+
+
+def _secure_cont_init() -> list[str]:
+    """openhab/cont-init.d e i suoi file di root, non scrivibili da altri
+    (Redmine #773). L'entrypoint del container di OpenHAB li esegue da root a ogni
+    avvio: finche' erano dell'utente openhab (9001), chi eseguiva codice come
+    openhab (una regola, Samba acceso) li riscriveva e al riavvio era root nel
+    container. Si cambiano solo proprietario e permessi, mai il contenuto, e
+    anche gli script messi a mano (ffmpeg, Redmine #322). Torna cio' che ha
+    sistemato."""
+    d = Path(config_manager.config.controller.data_path) / "openhab" / "cont-init.d"
+    fixed: list[str] = []
+    if not d.is_dir() or d.is_symlink():
+        return fixed
+    entries = [d] + sorted(d.iterdir())
+    for p in entries:
+        try:
+            st = os.lstat(p)
+            if os.path.islink(p):
+                logger.warning("cont-init.d: %s e' un link, lasciato com'e' (guardare a mano)", p.name)
+                continue
+            mode = st.st_mode & 0o7777
+            want = 0o755 if (os.path.isdir(p) or mode & 0o111) else 0o644
+            if (st.st_uid, st.st_gid) != (0, 0) or mode != want:
+                os.lchown(p, 0, 0)
+                os.chmod(p, want)
+                fixed.append(p.name if p != d else "cont-init.d/")
+        except OSError as exc:
+            logger.warning("cont-init.d: %s non sistemato: %s", p, exc)
+    if fixed:
+        logger.warning("cont-init.d: proprietario root e permessi %s sistemati per %s",
+                       "0755/0644", ", ".join(fixed))
+    return fixed
 
 
 def _fix_openhab_conf_owner() -> None:
@@ -1685,30 +1997,119 @@ _semantic_token_lock = threading.Lock()
 
 def _oh_rest(method: str, path: str, token: str = "", body: dict | None = None) -> tuple[str, str]:
     """Chiamata REST a OpenHAB dal network namespace dell'host. Ritorna
-    (codice HTTP, corpo)."""
+    (codice HTTP, corpo).
+
+    Il token passa a curl da un file 0600 (``-H @file``), non sulla riga di
+    comando: col pid dell'host la riga di comando si legge con ``ps`` da
+    chiunque sia sull'host (Redmine #774)."""
     cmd = ["curl", "-s", "-X", method, f"http://localhost:8080{path}",
            "-w", "\n%{http_code}", "-H", "Accept: application/json"]
-    if token:
-        cmd += ["-H", f"Authorization: Bearer {token}"]
-    tf_path = ""
-    if body is not None:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump(body, tf)
-            tf_path = tf.name
-        cmd += ["-H", "Content-Type: application/json", "-d", f"@{tf_path}"]
+    tmp_files: list[str] = []
     try:
+        if token:
+            with tempfile.NamedTemporaryFile("w", suffix=".hdr", delete=False) as hf:
+                hf.write(f"Authorization: Bearer {token}\n")     # NamedTemporaryFile: 0600
+                tmp_files.append(hf.name)
+            cmd += ["-H", f"@{hf.name}"]
+        if body is not None:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                json.dump(body, tf)
+                tmp_files.append(tf.name)
+            cmd += ["-H", "Content-Type: application/json", "-d", f"@{tf.name}"]
         res = _nsenter_net(cmd, timeout=60)
     finally:
-        if tf_path:
-            os.unlink(tf_path)
+        for f in tmp_files:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
     text, _, code = res.stdout.rpartition("\n")
     return code.strip(), text
 
 
+# Il token admin delle card semantiche e delle riparazioni si conia una volta e
+# si riusa anche dopo un riavvio del controller (Redmine #774): prima se ne
+# coniava uno a ogni avvio e nessuno li revocava (31 sulla centralina di test).
+_OH_TOKEN_FILE = ".openhab-admin-token"
+# Token che il controller ha coniato e che, se non sono quelli in uso, si
+# revocano: SEMANTIC (card e riparazioni), HABApp (config.yml), OTA (versioni
+# vecchie). Quelli degli script (arfeaImport, arfeamigrazione) e degli utenti no.
+_OH_OWN_TOKEN_RE = re.compile(r"^arfea(SEMANTIC|HABApp|OTA)\d+$")
+
+
+def _oh_token_file() -> Path:
+    return Path(config_manager.config.controller.data_path) / "arfea-controller" / _OH_TOKEN_FILE
+
+
+def _load_oh_token() -> str:
+    try:
+        tok = _oh_token_file().read_text().strip()
+        return tok if tok.startswith("oh.") else ""
+    except OSError:
+        return ""
+
+
+def _save_oh_token(token: str) -> None:
+    """File 0600 di root, nella cartella del controller (OpenHAB non la vede)."""
+    path = _oh_token_file()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("Token admin di OpenHAB non salvato: %s", exc)
+
+
+def _oh_token_name(token: str) -> str:
+    """oh.<nome>.<segreto> -> <nome>."""
+    parts = (token or "").split(".")
+    return parts[1] if len(parts) >= 3 and parts[0] == "oh" else ""
+
+
+def _revoke_oh_token(name: str) -> bool:
+    if not _OH_OWN_TOKEN_RE.match(name or ""):
+        return False
+    code, out = docker_manager.karaf_console(f"openhab:users rmApiToken {_OH_ADMIN} {name}")
+    ok = code == 0 and "not found" not in out.lower() and "error" not in out.lower()
+    if not ok:
+        logger.warning("Token %s non revocato: %s", name, out.strip()[-200:])
+    return ok
+
+
+def _revoke_old_oh_tokens() -> list[str]:
+    """Revoca i token admin coniati dal controller che non usa piu' nessuno."""
+    if not docker_manager.wait_karaf_ready(timeout=300):
+        return []
+    keep = {_oh_token_name(_semantic_token or _load_oh_token())}
+    habapp_name = habapp_manager.current_token_name()
+    code, out = docker_manager.karaf_console("openhab:users listApiTokens")
+    if code != 0:
+        return []
+    revoked = []
+    for name in re.findall(r"user=" + re.escape(_OH_ADMIN) + r"\b[^,]*, name=(\S+?),", out):
+        if name in keep or not _OH_OWN_TOKEN_RE.match(name):
+            continue
+        if name.startswith("arfeaHABApp") and (not habapp_name or name == habapp_name):
+            continue          # quello di HABApp, o non si sa quale sia: resta
+        if _revoke_oh_token(name):
+            revoked.append(name)
+    if revoked:
+        logger.warning("Token admin di OpenHAB vecchi revocati: %d (%s)", len(revoked),
+                       ", ".join(sorted({re.sub(r"\d+$", "", n) for n in revoked})))
+    return revoked
+
+
 def _oh_rest_auth(method: str, path: str, body: dict | None = None) -> tuple[str, str]:
-    """Come _oh_rest, con il token admin coniato solo alla prima risposta
-    401/403 e poi riusato: un token per avvio del controller, non per giro."""
+    """Come _oh_rest, col token admin salvato e riusato; se OpenHAB lo rifiuta
+    se ne conia uno nuovo, si salva e il vecchio si revoca."""
     global _semantic_token
+    if not _semantic_token:
+        _semantic_token = _load_oh_token()
     used = _semantic_token
     code, text = _oh_rest(method, path, used, body)
     if code in ("401", "403"):
@@ -1718,6 +2119,9 @@ def _oh_rest_auth(method: str, path: str, body: dict | None = None) -> tuple[str
                 if not token:
                     return code, err
                 _semantic_token = token
+                _save_oh_token(token)
+                if used:
+                    _revoke_oh_token(_oh_token_name(used))
         code, text = _oh_rest(method, path, _semantic_token, body)
     return code, text
 
@@ -1775,6 +2179,9 @@ def _semantic_cards_loop() -> None:
     Ritenta anche l'import dei widget, se l'ultimo non e' riuscito (#384)."""
     while True:
         try:
+            # Chiave delle regole JS: alla prima installazione la userdata
+            # nasce solo al primo avvio di OpenHAB (Redmine #766).
+            _ensure_openhab_key_file()
             if _oh_rest_ready():
                 _maybe_import_ui(wait_ready=False)
                 msg = _sync_semantic_cards()
@@ -1785,8 +2192,68 @@ def _semantic_cards_loop() -> None:
         time.sleep(_SEMANTIC_INTERVAL)
 
 
-def _trigger_rebuild() -> None:
+_SELFUPDATE_UNITS = ("arfea-selfupdate", "arfea-ripristino")
+
+
+def _selfupdate_running() -> bool:
+    """True se sull'host gira ancora un aggiornamento o un ripristino del
+    controller (l'unita' del guardiano aspetta /api/health del controller nuovo
+    e poi pulisce le immagini: e' attiva anche mentre questo processo parte)."""
+    for unit in _SELFUPDATE_UNITS:
+        try:
+            r = subprocess.run(["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
+                                "systemctl", "is-active", "--quiet", unit],
+                               capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            return True
+    return False
+
+
+_DEFERRED_UPDATE_WAIT = 30 * 60
+
+
+def _start_deferred_update(tarball_ver: str) -> None:
+    """Versione nuova trovata all'avvio mentre gira ancora l'aggiornamento di
+    prima (Redmine #811): si aspetta che quell'unita' finisca (al massimo 30
+    minuti) e si rifa' il controllo d'avvio da capo, con download, firma,
+    versione e tentativi come sempre. Il tarball scaricato non si tiene: lo
+    stesso file lo usa _repair_install. Intanto l'aggiornamento a mano risponde
+    «gia' in corso»."""
+    global _update_in_progress
+    if _update_in_progress:
+        return
+    _update_in_progress = True
+    _UPDATE_TARBALL.unlink(missing_ok=True)
+
+    def wait_and_update() -> None:
+        global _update_in_progress
+        try:
+            deadline = time.time() + _DEFERRED_UPDATE_WAIT
+            while _selfupdate_running():
+                if time.time() > deadline:
+                    logger.warning("Aggiornamento alla %s: quello di prima e' ancora in corso dopo "
+                                   "30 minuti, riprovo al prossimo avvio", tarball_ver or "?")
+                    _update_in_progress = False
+                    return
+                time.sleep(20)
+            logger.info("Aggiornamento di prima finito: controllo di nuovo la %s", tarball_ver or "?")
+            # Il controllo qui sotto puo' anche rimandare di nuovo (e rimettere
+            # il segno lui); se avvia il rebuild il controller verra' sostituito.
+            _update_in_progress = False
+            if _check_startup_update():
+                _update_in_progress = True
+        except Exception as exc:
+            logger.warning("Aggiornamento rimandato non riuscito: %s", exc)
+            _update_in_progress = False
+
+    threading.Thread(target=wait_and_update, name="aggiornamento-rimandato", daemon=True).start()
+
+
+def _trigger_rebuild() -> tuple[bool, str]:
     """Avvia rebuild e restart del container in un'unità systemd TRANSITORIA.
+    Rende (True, "") se l'unita' e' partita, (False, motivo) se no.
 
     Cruciale: il rebuild NON deve essere figlio del container. Con `docker compose
     up --force-recreate`, Docker ferma il vecchio container e uccide tutti i
@@ -1814,18 +2281,38 @@ def _trigger_rebuild() -> None:
                "&& docker compose up -d --build --force-recreate 2>&1 | logger -t arfea-update; "
                "sync; docker image prune -f 2>&1 | logger -t arfea-update; "
                "docker builder prune -f 2>&1 | logger -t arfea-update"]
-    subprocess.Popen([
-        "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
-        "systemd-run",
-        "--unit=arfea-selfupdate",
-        "--collect",            # rimuove l'unità a fine esecuzione (nome riusabile)
-        f"--setenv=ARFEA_DIR={dest}",
-        *cmd,
-    ])
+    # systemd-run senza --wait torna appena l'unita' e' partita: l'esito si
+    # guarda. Prima era un Popen senza controllo, e con l'unita' dell'
+    # aggiornamento di prima ancora attiva («Unit arfea-selfupdate.service
+    # already exists») il controller restava fermo a meta' avvio, convinto di
+    # stare per ripartire (Redmine #811).
+    try:
+        r = subprocess.run([
+            "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
+            "systemd-run",
+            "--unit=arfea-selfupdate",
+            "--collect",            # rimuove l'unità a fine esecuzione (nome riusabile)
+            f"--setenv=ARFEA_DIR={dest}",
+            *cmd,
+        ], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"systemd-run non eseguito: {exc}"
+    if r.returncode != 0:
+        # systemd-run colora gli errori anche senza terminale
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", r.stderr or r.stdout or "").strip().splitlines()
+        return False, (msg[-1] if msg else f"systemd-run codice {r.returncode}")
+    return True, ""
 
 
 def _install_dir() -> Path:
     return Path(config_manager.config.controller.data_path) / "arfea-controller"
+
+
+def _verify_controller_tarball(update_url: str, tarball_ver: str) -> None:
+    """Firma minisign del tarball appena scaricato (Redmine #772), con la
+    VERSION del tarball nel trusted comment. SignatureError se non va."""
+    ota_signature.OtaTrust(_install_dir()).verify_download(
+        update_url, _UPDATE_TARBALL, ota_signature.KIND_CONTROLLER, tarball_ver)
 
 
 def _build_space_problem() -> str:
@@ -1877,6 +2364,13 @@ def _repair_install() -> None:
             _UPDATE_TARBALL.unlink(missing_ok=True)
             heal.record(config_manager, "controller", f"{what}: il tarball pubblicato e' la {ver or '?'}, "
                         f"non la {VERSION}, quindi non li reinstallo: serve script/ripara-controller.sh")
+            return
+        try:
+            _verify_controller_tarball(update_url, ver)
+        except ota_signature.SignatureError as exc:
+            _UPDATE_TARBALL.unlink(missing_ok=True)
+            heal.record(config_manager, "controller", f"{what}: tarball della {VERSION} rifiutato ({exc}), "
+                        "non li reinstallo: serve script/ripara-controller.sh")
             return
         new_hash = _compute_file_hash(_UPDATE_TARBALL)
         _extract_and_install(_UPDATE_TARBALL, dest)
@@ -1946,6 +2440,19 @@ def _check_startup_update() -> bool:
             _UPDATE_TARBALL.unlink(missing_ok=True)
             return False
 
+        # Firma (Redmine #772): senza una firma valida di una chiave fidata il
+        # tarball non si installa. Si riprova al prossimo avvio: il server
+        # potrebbe avere solo la firma in ritardo.
+        try:
+            _verify_controller_tarball(update_url, tarball_ver)
+        except ota_signature.SignatureError as exc:
+            logger.error("Aggiornamento alla %s RIFIUTATO: %s", tarball_ver or "?", exc)
+            _set_update_status(SelfUpdateState.FAILED, f"Aggiornamento alla {tarball_ver or '?'} rifiutato: {exc}",
+                               from_version=VERSION, to_version=tarball_ver,
+                               started_at=datetime.now(), completed_at=datetime.now())
+            _UPDATE_TARBALL.unlink(missing_ok=True)
+            return False
+
         # Un tarball che per due volte non e' arrivato a far partire il
         # controller nuovo (build fallita, crash, ritorno a :prev del guardiano)
         # non si riprova a ogni avvio: si aspetta il prossimo (Redmine #355).
@@ -1981,6 +2488,16 @@ def _check_startup_update() -> bool:
             _UPDATE_TARBALL.unlink(missing_ok=True)
             return False
 
+        # L'aggiornamento che ha installato QUESTO controller e' ancora in corso
+        # (il guardiano aspetta la nostra /api/health): uscita una versione
+        # nuova nel frattempo, la si fa appena quello finisce. Intanto l'avvio
+        # normale: servizi, firewall, watchdog (Redmine #811).
+        if _selfupdate_running():
+            logger.warning("Aggiornamento alla %s trovato, ma quello di prima e' ancora in corso: "
+                           "lo faccio appena finisce", tarball_ver or "?")
+            _start_deferred_update(tarball_ver)
+            return False
+
         logger.info("Nuovo aggiornamento trovato, applicazione in corso...")
         # L'hash va in .update_hash solo quando la versione nuova e' partita
         # (ota_install.confirm): un'installazione interrotta si riprende.
@@ -1995,7 +2512,17 @@ def _check_startup_update() -> bool:
         logger.info("Aggiornamento applicato, rebuild e restart...")
         _set_update_status(SelfUpdateState.REBUILDING,
                            "Ricostruzione dell'immagine in corso, puo' richiedere alcuni minuti...")
-        _trigger_rebuild()
+        ok, why = _trigger_rebuild()
+        if not ok:
+            # I file nuovi restano su disco e il segno del tentativo pure: al
+            # prossimo avvio si riprova. Ora si parte con l'immagine che c'e'.
+            logger.error("Aggiornamento alla %s: rebuild non avviato (%s), avvio normale",
+                         tarball_ver or "?", why)
+            _set_update_status(SelfUpdateState.FAILED,
+                               f"Aggiornamento alla {tarball_ver or '?'}: rebuild non avviato ({why})",
+                               completed_at=datetime.now())
+            _UPDATE_TARBALL.unlink(missing_ok=True)
+            return False
         return True
 
     except Exception as exc:
@@ -2026,7 +2553,9 @@ def _do_self_update() -> None:
         # che l'aggiornamento non sia passato.
         _set_update_status(SelfUpdateState.REBUILDING,
                            "Ricostruzione dell'immagine in corso, puo' richiedere alcuni minuti...")
-        _trigger_rebuild()
+        ok, why = _trigger_rebuild()
+        if not ok:
+            raise RuntimeError(f"rebuild non avviato: {why}")
         logger.info("Update: rebuild avviato, il controller si riavvierà a breve")
     except Exception as exc:
         logger.error("Update fallito: %s", exc)
@@ -2082,6 +2611,15 @@ async def self_update(background_tasks: BackgroundTasks):
         _set_update_status(SelfUpdateState.IDLE, f"Già aggiornato alla versione {VERSION}.",
                            completed_at=datetime.now())
         return OperationResponse(success=False, message=f"Già aggiornato alla versione {VERSION}.")
+
+    try:
+        _verify_controller_tarball(update_url, tarball_ver)
+    except ota_signature.SignatureError as exc:
+        _UPDATE_TARBALL.unlink(missing_ok=True)
+        msg = f"Aggiornamento alla {tarball_ver or '?'} rifiutato: {exc}"
+        logger.error("%s", msg)
+        _set_update_status(SelfUpdateState.FAILED, msg, completed_at=datetime.now())
+        return OperationResponse(success=False, message=msg)
 
     # Una richiesta a mano riparte da capo coi tentativi; l'hash va in
     # .update_hash solo quando la versione nuova e' partita (Redmine #355).
@@ -2384,14 +2922,30 @@ def put_habapp_params(function: str, body: HABAppParamsUpdate):
     )
 
 
+def _same_number(a: str, b: str) -> bool:
+    """Stesso numero di telefono, a meno di spazi, trattini, punti e parentesi."""
+    norm = lambda s: re.sub(r"[\s\-./()]", "", s or "")  # noqa: E731
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
 @app.post("/api/linphone/call", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
 async def linphone_call(
+    request: Request,
     background_tasks: BackgroundTasks,
     number: str | None = None,
     message: str | None = None,
 ):
-    """Avvia una chiamata di emergenza. number/message opzionali sovrascrivono i default."""
+    """Avvia una chiamata di emergenza. number/message opzionali sovrascrivono i default.
+
+    Con la chiave di OpenHAB si chiama solo il numero configurato nel controller
+    (Redmine #766): chi prende OpenHAB non deve poter far chiamare un numero a
+    pagamento. Con la chiave completa il numero resta libero."""
     cfg = config_manager.config.linphone
+    # prima il permesso, poi lo stato di linphone
+    if (getattr(request.state, "key_scope", "") == "openhab" and number
+            and not _same_number(number, cfg.emergency_number)):
+        raise HTTPException(403, "Con la chiave di OpenHAB si chiama solo il numero di "
+                                 "emergenza configurato nel controller")
     if not cfg.enabled:
         raise HTTPException(400, "linphone non abilitato")
     num = number or cfg.emergency_number
@@ -2463,76 +3017,47 @@ def get_backup_status():
     return backup_manager.status
 
 
+def _latest_backup() -> Path | None:
+    data_path = Path(config_manager.config.controller.data_path)
+    return BackupManager.latest_local(data_path / "arfea-controller" / "backups")
+
+
 @app.get("/api/backup/list", dependencies=[Depends(verify_api_key)])
 def list_backups():
-    """List available backup files."""
-    data_path = Path(config_manager.config.controller.data_path)
-    backup_dir = data_path / "arfea-controller" / "backups"
-    if not backup_dir.exists():
+    """L'ultimo backup sulla centralina: e' l'unico che resta, e l'unico che si
+    puo' ripristinare (Redmine #767). Lo storico sta sul WebDAV, in solo
+    caricamento: da qui non si legge."""
+    latest = _latest_backup()
+    if latest is None:
         return []
-    files = sorted(backup_dir.glob("arfea-backup-*.tar.gz"), reverse=True)
-    return [
-        {
-            "name": f.name,
-            "size_mb": round(f.stat().st_size / 1024 / 1024, 1),
-            "date": f.name.split("-")[2] + "-" + f.name.split("-")[3] + "-" + f.name.split("-")[4].split("_")[0],
-        }
-        for f in files
-    ]
+    m = re.search(r"arfea-backup-(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})", latest.name)
+    return [{
+        "name": latest.name,
+        "size_mb": round(latest.stat().st_size / 1024 / 1024, 1),
+        "date": f"{m.group(1)} {m.group(2)}:{m.group(3)}" if m else "",
+    }]
 
 
-def _backup_file(backup_name: str) -> Path:
-    """Il file di un backup locale. Blocks path traversal."""
-    if "/" in backup_name or ".." in backup_name:
-        raise HTTPException(400, "Nome del backup non valido")
-
-    data_path = Path(config_manager.config.controller.data_path)
-    backup_file = data_path / "arfea-controller" / "backups" / backup_name
-    if not backup_file.exists() or not backup_file.is_file():
-        raise HTTPException(404, "Backup non trovato: aggiorna l'elenco")
-    return backup_file
-
-
-_backup_download_links = DownloadLinks()
-
-
-async def verify_backup_download(request: Request, backup_name: str, token: str = "",
-                                 api_key: str = Depends(api_key_header)):
-    """Come verify_api_key, ma al posto della chiave vale anche un link a tempo
-    rilasciato per questo backup (mai da IP pubblici)."""
-    client_ip = request.client.host if request.client else ""
-    if _is_private_ip(client_ip) and _backup_download_links.valid(token, backup_name):
-        return
-    await verify_api_key(request, api_key)
-
-
-@app.post("/api/backup/download-link/{backup_name}", dependencies=[Depends(verify_api_key)])
-def backup_download_link(backup_name: str):
-    """Link a tempo per scaricare un backup dal browser (Redmine #302): il
-    browser non puo' mettere X-API-Key in un download, e passare il file da
-    fetch() lo teneva tutto in memoria senza un segno in pagina."""
-    _backup_file(backup_name)
-    token = _backup_download_links.issue(backup_name)
-    return {
-        "url": f"/api/backup/download/{quote(backup_name)}?token={token}",
-        "expires_in": _backup_download_links.ttl,
-    }
-
-
-@app.get("/api/backup/download/{backup_name}", dependencies=[Depends(verify_backup_download)])
-def download_backup(backup_name: str):
-    """Download a backup file: con la API key, o col token di download-link."""
-    return FileResponse(
-        path=str(_backup_file(backup_name)),
-        filename=backup_name,
-        media_type="application/gzip",
-    )
+# I backup NON si scaricano (Redmine #767): contengono chiavi, token e
+# credenziali, e un utente qualsiasi della Web UI non deve poterli leggere. Il
+# download col link a tempo (#302) e' stato tolto nel 1.9.0.
 
 
 @app.post("/api/backup/restore", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
-async def run_restore(backup_name: str, background_tasks: BackgroundTasks):
-    background_tasks.add_task(backup_manager.run_restore, backup_name)
-    return OperationResponse(success=True, message=f"Restore from '{backup_name}' started")
+async def run_restore(background_tasks: BackgroundTasks, backup_name: str = ""):
+    """Ripristina l'ultimo backup della centralina (Redmine #767). Niente nome
+    libero, niente archivi da fuori, niente WebDAV: se arriva un nome, deve
+    essere quello dell'ultimo backup."""
+    latest = _latest_backup()
+    if latest is None:
+        raise HTTPException(404, "Nessun backup sulla centralina")
+    if backup_name and backup_name != latest.name:
+        raise HTTPException(400, f"Si ripristina solo l'ultimo backup: {latest.name}")
+    if backup_manager.status.state not in (BackupState.IDLE, BackupState.COMPLETED,
+                                           BackupState.FAILED):
+        raise HTTPException(409, "Backup o ripristino in corso: riprova quando ha finito")
+    background_tasks.add_task(backup_manager.run_restore)
+    return OperationResponse(success=True, message=f"Ripristino da '{latest.name}' avviato")
 
 
 # ---------------------------------------------------------------------------

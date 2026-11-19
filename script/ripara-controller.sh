@@ -2,8 +2,8 @@
 ###############################################################################
 # Diagnosi e ripristino del controller ARFEA su una centralina (Redmine #354, #355).
 #
-#   ./script/ripara-controller.sh --centralina <alias> [--apply] [--tarball FILE] [--forza]
-#   sudo bash ripara-controller.sh --qui [--apply] [--tarball FILE] [--forza]
+#   ./script/ripara-controller.sh --centralina <alias> [--apply] [--tarball FILE] [--forza] [--senza-firma]
+#   sudo bash ripara-controller.sh --qui [--apply] [--tarball FILE] [--forza] [--senza-firma]
 #
 # Serve quando il controller non c'e' piu' o non parte dopo un aggiornamento, in
 # particolare dopo un'interruzione di corrente: su un impianto i file appena
@@ -18,8 +18,11 @@
 # guardiano, riavvii recenti) e non tocca nulla.
 #
 # Con --apply, se trova qualcosa da riparare (o con --forza):
-#   1. prende il tarball OTA: quello di update_url di arfea.yml, scaricato dalla
-#      centralina, oppure --tarball FILE copiato dal PC (centralina senza linea);
+#   1. prende il tarball OTA con la sua firma (Redmine #772): dal PC lo scarica
+#      (o usa --tarball FILE, con FILE.minisig accanto), lo verifica sul PC e lo
+#      copia sulla centralina; con --qui lo scarica la centralina da update_url e
+#      lo verifica col suo minisign e le chiavi del controller installato. Senza
+#      una firma valida si ferma (--senza-firma solo se si sa cosa si fa);
 #   2. lo estrae in una cartella di appoggio accanto al controller, sync, e lo
 #      controlla col MANIFEST.sha256 se c'e';
 #   3. porta lo skeleton in OpenHAB (solo i file diversi, owner 9001), poi mette
@@ -35,7 +38,7 @@
 ###############################################################################
 set -u
 
-HOST=""; HERE=false; APPLY=false; FORZA=false; TB=""
+HOST=""; HERE=false; APPLY=false; FORZA=false; TB=""; NOSIG=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --centralina) [[ -n "${2:-}" ]] || { echo "--centralina vuole l'alias ssh"; exit 1; }; HOST=$2; shift ;;
@@ -43,13 +46,42 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=true ;;
     --forza) FORZA=true ;;
     --tarball) [[ -f "${2:-}" ]] || { echo "--tarball vuole un file esistente"; exit 1; }; TB=$2; shift ;;
+    --senza-firma) NOSIG=true ;;
     *) echo "opzione sconosciuta: $1"; exit 1 ;;
   esac
   shift
 done
+
+# Firma del tarball (Redmine #772): sulla centralina va solo un tarball con una
+# firma valida di una chiave fidata. Dal PC si verifica sul PC (minisign e
+# chiavi del repo); con --qui sulla centralina, col minisign dell'host e le
+# chiavi del controller installato. --senza-firma solo se si sa cosa si fa.
+verifica() {   # verifica <tarball> <cartella con ota-*.pub>
+  local f=$1 dir=$2 ver k tc
+  if $NOSIG; then echo "ATTENZIONE: firma del tarball NON controllata (--senza-firma)"; return 0; fi
+  command -v minisign >/dev/null \
+    || { echo "ERRORE: minisign non c'e' (apt install minisign), oppure --senza-firma se sai cosa fai"; return 1; }
+  [[ -s "$f.minisig" ]] || { echo "ERRORE: manca la firma $f.minisig"; return 1; }
+  ver=$(tar -xJOf "$f" arfea-controller/app/main.py 2>/dev/null | sed -n 's/^VERSION = "\(.*\)"/\1/p' | head -1)
+  for k in "$dir"/ota-*.pub; do
+    [[ -s "$k" ]] || continue
+    [[ "$k" == *PROVA* && "${ARFEA_OTA_PROVA:-}" != 1 ]] && continue
+    if tc=$(minisign -V -p "$k" -m "$f" -x "$f.minisig" -Q 2>/dev/null); then
+      if [[ "$tc" =~ ^"arfea-controller $ver timestamp:"[0-9]+$ ]]; then
+        echo "firma valida ($(basename "$k")), versione $ver"; return 0
+      fi
+      echo "ERRORE: la firma e' per «$tc», il tarball e' la ${ver:-?}"; return 1
+    fi
+  done
+  echo "ERRORE: firma non valida per le chiavi di $dir"; return 1
+}
+scarica() {    # scarica <url> <file>: tarball e firma
+  curl -fsSL -m 300 -o "$2" "$1" && curl -fsSL -m 60 -o "$2.minisig" "$1.minisig" \
+    || { echo "ERRORE: download di $1 (o della sua firma) non riuscito"; return 1; }
+}
 if [[ -z "$HOST" ]] && ! $HERE; then
-  echo "uso: $0 --centralina <alias> [--apply] [--tarball FILE] [--forza]"
-  echo "     sudo bash $0 --qui [--apply] [--tarball FILE] [--forza]"
+  echo "uso: $0 --centralina <alias> [--apply] [--tarball FILE] [--forza] [--senza-firma]"
+  echo "     sudo bash $0 --qui [--apply] [--tarball FILE] [--forza] [--senza-firma]"
   exit 1
 fi
 
@@ -99,7 +131,10 @@ manifest_bad() {   # $1 = cartella col MANIFEST; file installati che non tornano
 }
 image_main_size() { docker run --rm --network none --entrypoint wc arfea-controller:latest -c /app/app/main.py 2>/dev/null | awk '{print $1}'; }
 health() { curl -sf -m 5 -o /dev/null http://127.0.0.1:8888/api/health; }
-version() { curl -s -m 5 http://127.0.0.1:8888/api/system/info 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'; }
+# Dal 1.9.0 il controller vuole la chiave anche da 127.0.0.1 (Redmine #765): con
+# curl -K resta fuori dalla riga di comando. Uno piu' vecchio ignora l'header.
+ctrl_auth() { printf 'header = "X-API-Key: %s"\n' "$(yml api_key)"; }
+version() { curl -K <(ctrl_auth) -s -m 5 http://127.0.0.1:8888/api/system/info 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'; }
 
 diagnose() {
   PROBLEMS=()
@@ -286,13 +321,36 @@ REMOTE_EOF
 if $HERE; then
   [[ $EUID -eq 0 ]] || { echo "con --qui serve root: sudo bash $0 --qui ..."; exit 1; }
   tbarg=-
-  if [[ -n "$TB" ]]; then cp "$TB" /var/tmp/arfea-ripristino-in.tar.xz && tbarg=/var/tmp/arfea-ripristino-in.tar.xz; fi
+  if $APPLY; then
+    IN=/var/tmp/arfea-ripristino-in.tar.xz
+    y=/opt/docker_store/arfea-controller/config/arfea.yml
+    yv() { awk -v k="$1" '/^controller:/{c=1;next} c && /^[^[:space:]]/{c=0} c && $1 == k":" {v=$2; gsub(/["'\'']/, "", v); print v; exit}' "$y" 2>/dev/null; }
+    data=$(yv data_path); data=${data:-/opt/docker_store}
+    if [[ -n "$TB" ]]; then
+      cp "$TB" "$IN"; [[ -f "$TB.minisig" ]] && cp "$TB.minisig" "$IN.minisig"
+    else
+      url=$(yv update_url); url=${url:-https://cloud.domoticaundici.it/ota/arfea-controller.tar.xz}
+      scarica "$url" "$IN" || exit 1
+    fi
+    verifica "$IN" "$data/arfea-controller/app/keys" || exit 1
+    tbarg=$IN
+  fi
   bash "$REMOTE" "$APPLY" "$FORZA" "$tbarg"
   exit $?
 fi
 
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 "$HOST")
 tbarg=-
+if $APPLY; then
+  # Dal PC il tarball si scarica e si verifica qui: la centralina riceve solo
+  # un tarball controllato (Redmine #772).
+  if [[ -z "$TB" ]]; then
+    WD=$(mktemp -d); trap 'rm -f "$REMOTE"; rm -rf "$WD"' EXIT
+    TB=$WD/arfea-controller.tar.xz
+    scarica "${ARFEA_UPDATE_URL:-https://cloud.domoticaundici.it/ota/arfea-controller.tar.xz}" "$TB" || exit 1
+  fi
+  verifica "$TB" "$(cd "$(dirname "$0")/.." && pwd)/arfea-controller/app/keys" || exit 1
+fi
 if [[ -n "$TB" ]] && $APPLY; then
   echo "copio $TB su $HOST..."
   "${SSH[@]}" "sudo tee /var/tmp/arfea-ripristino-in.tar.xz >/dev/null" <"$TB" 2>/dev/null \

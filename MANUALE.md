@@ -40,7 +40,7 @@ backup/ripristino, rete, reboot dell'OS e aggiornamenti, via REST API e web UI.
   │  └─────────┬──────────┘  pid: host + nsenter (host ops)  │
   │            │ Docker API                                   │
   │            ▼  crea/gestisce dinamicamente                 │
-  │  openhab(8080,host) · samba(139/445) · mosquitto(1883)   │
+  │  openhab(8080,host) · mosquitto(1883)                     │
   │  habapp · zwave-js-ui(8091) · zigbee2mqtt(8090)          │
   │  node-red(1880) · otbr(Thread/Matter)                    │
   └─────────────────────────────────────────────────────────┘
@@ -225,7 +225,7 @@ loop).
 |---|---|
 | **core** (`core: true`) | Sempre attivo, non disattivabile (openhab) |
 | **auto-dipendenza** | Attivato dalle regole `dependencies` (mosquitto) |
-| **opzionale** | Attivabile/disattivabile dall'utente (habapp, zwave, zigbee, node-red, otbr, samba) |
+| **opzionale** | Attivabile/disattivabile dall'utente (habapp, zwave, zigbee, node-red, otbr) |
 
 ### Device seriali (importante)
 
@@ -334,8 +334,8 @@ vuoto e all'avvio torna al default; prima va corretto a mano.
 - **Manuale da UI:** pulsante *"Aggiorna Controller"* nella sezione Sistema.
 - **Manuale da API:**
   ```bash
-  # sulla board
-  curl -X POST http://localhost:8888/api/system/update
+  # sulla board (K = la API key, vedi §7)
+  curl -H "X-API-Key: $K" -X POST http://localhost:8888/api/system/update
   journalctl -t arfea-update -f          # segui il rebuild
   ```
 
@@ -470,8 +470,8 @@ Più semplice ancora, dal PC: `./script/ripara-controller.sh --centralina <alias
    senza download né riavvio, e la scarica quando lo si accende. Se cambiano solo
    servizi spenti, l'aggiornamento non fa nemmeno il backup.
 3. Premi **"Applica aggiornamento"**. Sequenza: backup → (migrazioni) → pull nuove
-   immagini → riavvio servizi aggiornati → verifica ripartenza. In caso di
-   problema fa **rollback** dei tag.
+   immagini → riavvio servizi aggiornati → verifica ripartenza → pulizia del disco.
+   In caso di problema fa **rollback** dei tag (e la pulizia non parte).
 4. **Segui l'avanzamento nella stessa card** (dal controller 1.8.3). Compare una riga
    *"Aggiornamento in corso"* con la fase (backup, scaricamento, riavvio, …), la
    percentuale, una barra e il dettaglio (versione di destinazione, componente, ora
@@ -493,19 +493,41 @@ del backup. Prima l'aggiornamento partiva, fermava l'impianto per il backup e fa
 download. Conta l'architettura di Docker, non del kernel: un Raspberry Pi OS a 32 bit
 gira spesso su un kernel a 64 bit ([§4.9](#49-raspberry-pi-col-controller)).
 
+**Pulizia del disco a fine aggiornamento (dal controller 1.8.27, Redmine #542).** Un
+aggiornamento lascia l'immagine vecchia di ogni servizio aggiornato e, se cambia OpenHAB,
+la copia tar dell'userdata che l'immagine OpenHAB scrive in `openhab/userdata/backup`
+(300-620 MB). Quando l'aggiornamento è riuscito e ha scaricato almeno un'immagine, il
+controller lancia sull'host `script/pulizia-post-migrazione.sh --apply --dopo-aggiornamento`
+(arriva col tarball del controller) nell'unità transitoria `arfea-pulizia`, che va avanti
+anche se il controller si riavvia. Lo script aspetta fino a 30 minuti che OpenHAB sia sano
+e che non ci siano backup o altri aggiornamenti in corso, poi fa la parte di manutenzione
+della pulizia a mano ([§4.7](#47-migrazione-da-centralina-esistente--arfea-controller)):
+copie tar dell'userdata, immagini che nessun container usa e che `arfea.yml` non nomina,
+cache di build, kernel non più installati, cache, cache apt, journal oltre 200 MB (col
+tetto fisso) e log ruotati. Non tocca il backup pre-migrazione (è la strada per tornare
+indietro dalla migrazione), la vecchia execpipe e il repository NodeSource: quelli restano
+alla pulizia a mano, a impianto confermato in esercizio. Il backup fatto dal controller
+prima dell'aggiornamento resta. Cosa ha tolto, e lo spazio prima e dopo:
+```bash
+journalctl -u arfea-pulizia --no-pager
+```
+Dopo la pulizia l'immagine di prima non è più sulla centralina: tornare alla versione
+precedente vuol dire riscaricarla.
+
 > ⚠️ **OpenHAB 5.2.0 e controller fino alla 1.8.2:** i pulsanti del widget ARFEA non
 > fanno niente (la regola riceve l'azione vuota: nel log `ARFEA action=` e `unknown
 > action ""`). Il controller 1.8.3 corregge la regola; nel frattempo l'aggiornamento
 > si applica dalla Web UI del controller o dalla riga di comando qui sotto.
 
-Da riga di comando (equivalente, da localhost senza API key):
+Da riga di comando (equivalente; dal 1.9.0 la API key serve anche da localhost):
 ```bash
 # sulla board
-curl -s localhost:8888/api/system/releases/check          # cosa è disponibile
-curl -s -X POST localhost:8888/api/system/releases/apply  # aggiorna tutto
-curl -s -X POST 'localhost:8888/api/system/releases/apply?services=openhab,habapp'  # solo alcuni
-curl -s -X POST 'localhost:8888/api/system/releases/apply?exclude=zwave-js-ui'      # tutti tranne questi (1.8.8)
-watch -n5 'curl -s localhost:8888/api/system/releases/status'   # fase, messaggio, progress (%)
+K=$(sudo sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml | head -1 | tr -d "\"'")   # la chiave (dal 1.9.0 serve anche da localhost)
+curl -s -H "X-API-Key: $K" localhost:8888/api/system/releases/check          # cosa è disponibile
+curl -s -H "X-API-Key: $K" -X POST localhost:8888/api/system/releases/apply  # aggiorna tutto
+curl -s -H "X-API-Key: $K" -X POST 'localhost:8888/api/system/releases/apply?services=openhab,habapp'  # solo alcuni
+curl -s -H "X-API-Key: $K" -X POST 'localhost:8888/api/system/releases/apply?exclude=zwave-js-ui'      # tutti tranne questi (1.8.8)
+watch -n5 "curl -s -H 'X-API-Key: $K' localhost:8888/api/system/releases/status"   # fase, messaggio, progress (%)
 cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-controller   # il dettaglio
 ```
 
@@ -516,7 +538,7 @@ cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-
    tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno
    dell'installazione, diversa da impianto a impianto. Nel manifest vanno **tutte** le
    immagini (dalla 2026.09.02 anche mosquitto, zigbee2mqtt, node-red, otbr), non solo
-   quelle dei servizi accesi: fuori resta solo samba. Controlla anche che il tag non sia
+   quelle dei servizi accesi. Controlla anche che il tag non sia
    più vecchio di quello che `:latest` dava già agli impianti (Node-RED: `latest` è la
    5.x dal 9/6/2026), per non fare un downgrade.
 2. **Leggi i breaking change** dai repo ufficiali (OpenHAB, HABApp, zwave-js-ui,
@@ -526,7 +548,12 @@ cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-
    o di meno (nella 2026.10.02 il proxy delle sitemap rompeva meno di quanto
    annunciato, e la correzione di ipcamera annunciata per la 5.2.2 nel jar non
    c'era). Se cambia il motore HABApp, il codice ARFEA deve girare **sia sul motore
-   vecchio sia sul nuovo** (vedi §6.4) e si prova in locale su entrambi.
+   vecchio sia sul nuovo** (vedi §6.4) e si prova in locale su entrambi. Si prova
+   anche il `config.yml` degli impianti migrati, che non è il template: si
+   confrontano fra le due versioni i modelli della config di HABApp
+   (`HABApp/config/models/`) e le conversioni dei formati vecchi
+   (`HABApp/config/loader.py` e i validator dei modelli). Una conversione tolta ferma
+   HABApp dove il file vecchio c'è ancora (2026.10.02, Redmine #828).
 3. Se servono fix, scrivi gli script in `migrations/<versione>/pre.sh` (e/o
    `post.sh`) — contratto in [migrations/README.md](migrations/README.md).
    **Rigenera e ripubblica il tarball** del controller (le migrazioni viaggiano lì).
@@ -534,6 +561,33 @@ cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-
 5. Porta `latest` alla nuova versione in `releases.json` e pubblicalo. La release nuova
    va **prima** di `2026.08-ESEMPIO`: l'ordine della lista è il percorso di upgrade, e
    dopo l'esempio si attraverserebbero le sue migrazioni.
+6. **Digest delle immagini** (consigliato): `./script/publish-ota.sh --digests` stampa il
+   blocco `"digests": {...}` della release `latest`, da incollare accanto a `"images"`.
+   Con il digest l'apply scarica esattamente l'immagine collaudata, anche se qualcuno
+   ripubblica lo stesso tag. La prova a vuoto di `publish-ota.sh` li confronta col registro.
+
+**Firma (Redmine #772).** Tarball del controller, codice HABApp e `releases.json` si
+firmano con minisign; le centraline rifiutano un file senza firma valida. Serve
+`minisign` sul PC (`sudo apt install minisign`) e la chiave privata in
+`~/.arfea/ota-principale.key` (o `ARFEA_OTA_KEY=...`), con la sua passphrase:
+
+```bash
+# sul PC
+./script/build-update-tarball.sh        # chiede la passphrase, scrive anche .minisig
+./script/build-habapp-tarball.sh        # solo se cambia il codice HABApp
+./script/publish-ota.sh                 # prova a vuoto: firme controllate con le chiavi delle centraline
+./script/publish-ota.sh --apply         # firma releases.json se serve, carica file + firme
+```
+
+Gli script si rifiutano se in `arfea-controller/app/keys/` ci sono chiavi di prova
+(`*-PROVA.pub`). Chiavi, rotazione, revoca e cosa fare se una chiave si perde:
+[SICUREZZA.md](SICUREZZA.md).
+
+Se una centralina dice «firma … assente sul server», prima controlla dal PC che il
+file ci sia (`curl -I https://cloud.domoticaundici.it/ota/releases.json.minisig`).
+Fino al controller 1.9.5 lo stesso messaggio usciva anche per un errore di rete di
+un momento: se il file c'è, basta ripetere il controllo. Dal 1.9.6 il controller
+riprova tre volte, e «assente» vuol dire davvero 404 (Redmine #801).
 
 Il manifest `releases.json` (su `releases_url`): `releases` è la lista ordinata
 dalla più vecchia alla più recente; `latest` è la versione bersaglio; ogni release
@@ -547,7 +601,7 @@ elenca i tag certificati e opzionalmente `controller_min` e `migrations`.
   vuoto di proposito: vanno sistemate a mano (vedi §4.2).
 - **Widget "Aggiornamenti" mancante:** dalla 1.3.0 viene reimportato da solo dopo
   un OTA, e dalla 1.8.18 si ritenta ogni 10 minuti finché l'import non riesce.
-  Per forzare: `curl -s -X POST localhost:8888/api/system/import-ui`.
+  Per forzare: `curl -s -H "X-API-Key: $K" -X POST localhost:8888/api/system/import-ui` (K = la API key, §7).
 
 ### 4.7 Migrazione da centralina esistente → arfea-controller
 
@@ -620,7 +674,8 @@ al rebuild OTA) e la cache di build del controller (~475 MB fino alla 1.8.15), s
 root e degli utenti e glmark2 (benchmark della GPU compilato quando le ODROID sono state
 preparate: per lui c'erano i compilatori), la vecchia *execpipe* (`/opt/mypipe` + `/opt/execpipe.sh` @reboot: il
 vecchio OpenHAB in docker ci scriveva comandi che un ciclo eseguiva da root) se nessun
-container la monta più, la cache apt, il journal oltre 200 MB e i log ruotati. Al journal
+container la monta più, la cache apt, il journal oltre 200 MB e i log ruotati (la storia
+di apt e dpkg resta: è l'unico modo di sapere poi quale pacchetto se n'è andato). Al journal
 mette anche un tetto fisso di 200 MB (`/etc/systemd/journald.conf.d/arfea.conf`), se nessuno
 ne ha già messo uno: ridurlo una volta non basta, perché un servizio che riparte in ciclo lo
 riporta a 1 GB in pochi giorni (Redmine #367). Toglie anche il repository apt di NodeSource
@@ -639,12 +694,14 @@ servizi, processi, cartelle, repository) e scrive cosa è rimasto; senza `--nati
 cosa c'è ancora. Dopo non si torna più al nativo. Con `--pacchetti` toglie i pacchetti che al controller non servono,
 ognuno solo se regge la sua condizione: OpenJDK se niente di nativo usa Java (Undici,
 OpenHAB, un altro servizio), `linux-firmware` col kernel Hardkernel 4.9 e nessun dispositivo
-wifi o bluetooth (da `/media/boot` si avvia senza, e il pacchetto non ha script di rimozione),
+wifi o bluetooth (da `/media/boot` si avvia senza, e il pacchetto non ha script di rimozione;
+una chiavetta wifi ancora in modalità CD-ROM conta come wifi, vedi §6.11 «Un AP fatto a mano»),
 nodejs se nessun servizio lo usa, samba nativo con `smbd` spento, ModemManager se non vede un
 modem (sonda le seriali di Z-Wave e Zigbee), compilatori, tutti i pacchetti `-dev` e attrezzi per costruire
 pacchetti (`debhelper`, `devscripts`, `lintian`, `libtool`, `cmake`, ...) se non c'è `dkms`, nginx
 spento; con loro le dipendenze rimaste orfane. Restano quello che serve al controller e agli
-script (docker, openvpn, NetworkManager, `python3-yaml`, curl, git, rsync, ...), le chiavi dei repository apt, le librerie
+script (docker, openvpn, NetworkManager, `python3-yaml`, curl, git, rsync, ...), `usb-modeswitch`
+(arriva con ModemManager, ma serve alle chiavette wifi che partono come CD-ROM: Redmine #813), le chiavi dei repository apt, le librerie
 dei programmi compilati a mano in `/usr/local` e `/opt` e quello che apt già prima dava per
 inutile; se apt volesse togliere altro la rimozione non parte. Su un
 impianto ha liberato 2,2 GB (177 pacchetti). Con `--undici-nativo`, solo se il container
@@ -665,7 +722,11 @@ In `/root` non tocca i dump del database di deasy (escluso dal backup del contro
 gli archivi di Undici; non tocca deasy in docker con la sua Zulu
 (`/opt/docker_store/deasy/zulu*.tar.gz`: il kit si copia da lì, e il backup la esclude), i
 backup del controller e i volumi docker di servizi in uso. Non parte durante un backup, un
-aggiornamento di versione o un aggiornamento del controller.
+aggiornamento di versione o un aggiornamento del controller. Dal controller 1.8.27 la parte
+di manutenzione (tutto tranne backup pre-migrazione, execpipe e NodeSource) la fa da solo
+il controller a fine aggiornamento di versione, con `--dopo-aggiornamento`
+([§4.4](#44-aggiornare-le-versioni-software-dallapp-non-tecnico)); l'opzione non si combina
+con `--nativo`, `--pacchetti`, `--undici-nativo`.
 
 Per far posto non si usa `docker system prune -a`: toglie anche i container fermi con le loro
 immagini (su un impianto la MariaDB di Undici) e i tag esatti di `arfea.yml` quando un
@@ -822,7 +883,8 @@ del template, cioè quelle della release certificata.
    scarica il controller). **Le cartelle native NON vengono cancellate: restano come
    backup.**
 3. **Servizi companion** (verificati sull'OS con `systemctl`/`pgrep`):
-   - `habapp`, `mosquitto`, `samba` → **abilitati sul controller** + `stop`+`disable` nativo;
+   - `habapp`, `mosquitto` → **abilitati sul controller** + `stop`+`disable` nativo;
+     `samba` invece si ferma e basta: sul controller non c'è più (§6.2);
    - `frontail` → **solo `stop`+`disable`** (non più necessario, nessun servizio controller);
    - `nodered` (Node-RED nativo) → **servizio node-red del controller**. La cartella
      utente (flow, credenziali, nodi aggiunti; `~<utente>/.node-red` o quella di
@@ -844,9 +906,19 @@ del template, cioè quelle della release certificata.
    - **mosquitto**: si porta il suo `mosquitto.db` (i retained: il pacchetto Debian ha
      la persistenza accesa), solo se il controller estratto è almeno il 1.8.11. Con
      uno più vecchio il broker partirebbe senza leggerlo, e al primo avvio con la
-     persistenza caricherebbe valori vecchi di giorni. La config non si porta: il
-     broker del controller è anonimo sulla 1883, e se il nativo aveva utenti, ACL,
-     bridge o altri listener lo script lo elenca fra le cose da rifare a mano.
+     persistenza caricherebbe valori vecchi di giorni. Se il nativo aveva utenti
+     (`password_file`) e ACL, si portano nel broker del controller (config dal
+     template più `password_file` e `acl_file`), e l'accesso anonimo resta com'era
+     sul nativo (Redmine #779): il broker non diventa anonimo senza dirlo. Bridge,
+     PSK, certificati e listener oltre la 1883 non si portano: lo script lo dice e
+     chiede se continuare (default no, prima di toccare qualunque cosa;
+     `MIGRATE_MOSQUITTO_SENZA_EXTRA=si` per andare avanti).
+   - **utenti OpenHAB con password banale** (il nome utente, `admin`, `openhab`,
+     `habopen`, `password`; il vecchio stack creava `admin/admin`): ricevono una
+     password casuale, scritta a OpenHAB fermo in `users.json` come fa
+     `changePassword`; la nuova è in `/opt/docker_store/arfea-controller/.credentials`.
+     Vale anche nel flusso docker. `MIGRATE_CAMBIA_PASSWORD_OH=no` la lascia com'è,
+     con un avviso.
    - **Container compagni**: se accanto al nativo gira un vecchio compose con container
      che si chiamano come i servizi del controller (`habapp`, `zwave-js-ui`,
      `zigbee2mqtt`, `node-red`, `mosquitto`), sono loro a fare il lavoro (su un
@@ -1236,17 +1308,18 @@ docker compose down                      # ferma e rimuove il controller
 
 ### 5.2 I container gestiti dal controller (modo corretto: API)
 
-openhab, samba, mosquitto, habapp, zwave-js-ui, zigbee2mqtt, node-red, otbr **non**
+openhab, mosquitto, habapp, zwave-js-ui, zigbee2mqtt, node-red, otbr **non**
 sono nel compose: gestiscili dalla web UI, dal widget OpenHAB o via API.
 ```bash
-# sulla board (localhost = niente API key)
-curl -s localhost:8888/api/services                       # lista + stato
-curl -s localhost:8888/api/services/openhab               # stato singolo
-curl -X POST localhost:8888/api/services/openhab/start    # avvia
-curl -X POST localhost:8888/api/services/openhab/restart  # riavvia (env invariate)
-curl -X POST localhost:8888/api/services/openhab/recreate # RICREA (applica arfea.yml)
-curl -X PUT  localhost:8888/api/services/node-red/enable  # abilita+avvia+dipendenze
-curl -X PUT  localhost:8888/api/services/node-red/disable # disabilita+ferma
+# sulla board (dal 1.9.0 la API key serve anche da localhost)
+K=$(sudo sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml | head -1 | tr -d "\"'")   # la chiave (dal 1.9.0 serve anche da localhost)
+curl -s -H "X-API-Key: $K" localhost:8888/api/services                       # lista + stato
+curl -s -H "X-API-Key: $K" localhost:8888/api/services/openhab               # stato singolo
+curl -H "X-API-Key: $K" -X POST localhost:8888/api/services/openhab/start    # avvia
+curl -H "X-API-Key: $K" -X POST localhost:8888/api/services/openhab/restart  # riavvia (env invariate)
+curl -H "X-API-Key: $K" -X POST localhost:8888/api/services/openhab/recreate # RICREA (applica arfea.yml)
+curl -H "X-API-Key: $K" -X PUT  localhost:8888/api/services/node-red/enable  # abilita+avvia+dipendenze
+curl -H "X-API-Key: $K" -X PUT  localhost:8888/api/services/node-red/disable # disabilita+ferma
 ```
 
 ### 5.3 Comandi `docker` diretti sui container gestiti
@@ -1342,11 +1415,14 @@ leggere al proxy qualunque pagina di quell'host. L'app, che mostra le sitemap, s
 la stessa regola; le pagine della Main UI non passano dal proxy e non cambiano. Il
 controller non scrive l'elenco da solo.
 
-### 6.2 Samba (opzionale, porte 139/445)
-Condivisione file per accesso ai `conf/` di OpenHAB da rete. Non è più core: nel
-template è spento (`enabled: false`), resta acceso sugli impianti migrati che lo
-usavano. Probabilmente si toglie; per questo è l'unico servizio a `:latest`, fuori da
-`releases.json`.
+### 6.2 Samba (tolto)
+Non c'è più (controller 1.9.4, release 2026.11.02, Redmine #763). Condivideva
+`openhab/conf` in scrittura, con utente e password fissi e l'accesso guest: chi era
+in LAN poteva scrivere regole in OpenHAB, cioè eseguire codice. Sugli impianti dove
+c'era lo toglie l'aggiornamento di versione 2026.11.02 (`remove_services.yml`):
+container fermato e cancellato, servizio tolto da `arfea.yml`, immagine tolta. Le
+cartelle condivise erano quelle di OpenHAB, quindi non si perde niente. I file di
+`openhab/conf` si raggiungono via SSH/SFTP con la chiave.
 
 ### 6.3 Mosquitto (auto-dipendenza, porta 1883)
 Broker MQTT. Avviato **automaticamente** quando abiliti zwave-js-ui o zigbee2mqtt;
@@ -1419,6 +1495,16 @@ qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HAB
 `infraRed/`, le regole native copiate da una migrazione) il controller non le tocca:
 prima di passare un impianto a HABApp 26 si controlla che non usino quelle API.
 `./script/prova-habapp.sh` fa girare il codice in locale sui due motori.
+
+Cambia anche il formato di `config.yml`. HABApp 26 rifiuta quello scritto dal vecchio
+HABApp, che la 25.12 convertiva da sola in memoria: `client_id` nella sezione `mqtt`
+(oggi si chiama `identifier`) e un topic con la QoS vuota (`- - '#'` e sotto `  - `).
+HABApp resta in riavvio continuo, e nel log del container si legge «validation errors
+for ApplicationConfig». Dal 1.9.8 il controller lo converte da solo, nel provisioning
+e a ogni avvio (Redmine #828). Tocca solo la sezione `mqtt`, il significato resta
+uguale, e prima fa una copia in `config.yml.bak-<epoca>`. Una forma che non sa
+convertire (per esempio `- ['#', null]`) la lascia com'è e lo scrive nel log: va
+corretta a mano.
 
 **Log.** `logging.yml` è deployato solo se manca, con livello **WARN**. Se lo
 alzi a DEBUG per diagnosticare un impianto, un riavvio del container non te lo
@@ -1685,12 +1771,23 @@ avvio NM rimette il blocco rfkill anche sulla scheda esclusa e create_ap esce co
 *Operation not possible due to RF-kill*. Si risolve con `sudo nmcli radio wifi on`
 (resta salvato) e `sudo systemctl enable --now create_ap`.
 
+Altra trappola: create_ap che riparte ogni 5 secondi con *'wlan0' is not a WiFi
+interface*, e `lsusb` che mostra la chiavetta come `0bda:1a2b ... (Driver CDROM Mode)`
+(c'è un `/dev/sr0`). Molte chiavette Realtek, la RTL8821CU compresa, si accendono come
+un CD-ROM coi driver per Windows, e solo `usb-modeswitch` le passa a wifi (`0bda:c820`,
+driver `8821cu`). Senza il pacchetto la chiavetta resta CD-ROM dal primo riavvio, e con
+lei il wifi di create_ap e i dispositivi che ci stanno (su un impianto Shelly e sensore
+del gas, Redmine #813). Subito: `sudo eject /dev/sr0`, poi create_ap riparte da solo. Per
+i riavvii: `sudo apt-get install --no-install-recommends usb-modeswitch
+usb-modeswitch-data`, che ha la regola udev per `0bda:1a2b`.
+
 ---
 
 ## 7. Interfaccia web e API REST
 
 ### Web UI
-`http://<IP_CENTRALINA>:8888`. Richiede la API key, che resta salvata nel browser
+`http://<IP_CENTRALINA>:8888`. Richiede la API key completa da qualsiasi rete, VPN
+compresa (dal 1.9.0; la chiave di OpenHAB non basta), che resta salvata nel browser
 («Esci» la dimentica). Raggiungibile solo da LAN o VPN.
 
 Dal controller 1.8.6 è divisa in **cinque sezioni**. Sul telefono si scelgono dalla
@@ -1706,7 +1803,7 @@ aperta in arancione.
 | **Impianto** | HABApp (funzioni attive), configurazione dell'impianto (`params/*.yml`), porte seriali dei dispositivi, rete Zigbee (con zigbee2mqtt acceso: rete propria o predefinita, rete nuova su richiesta, §6.6), telefono di emergenza. |
 | **Rete** | LAN, wifi, access point di emergenza; installazione di NetworkManager se manca. |
 | **Aggiornamenti** | Versioni dei software (release certificate, con avanzamento e scelta *continua senza backup / ferma*), controller, pacchetto addon offline. |
-| **Backup** | Backup manuale, ripristino (elenco aggiornato all'apertura della sezione), download di un backup locale (freccia accanto al backup), destinazione WebDAV (URL, utente, password). |
+| **Backup** | Backup manuale, ripristino dell'ultimo backup della centralina (l'unico che resta e l'unico che si ripristina; dal 1.9.0 non si scarica), destinazione WebDAV (URL, utente, password). |
 
 Un pallino sulla sezione (arancione = da guardare, rosso = problema) segnala dove
 c'è qualcosa in sospeso anche senza aprirla.
@@ -1714,20 +1811,35 @@ c'è qualcosa in sospeso anche senza aprirla.
 ### API REST
 Base: `http://<IP>:8888/api` — documentazione interattiva su `http://<IP>:8888/docs`.
 
-**Autenticazione:**
+**Autenticazione** (dal controller 1.9.0, Redmine #765, #766): la chiave
+nell'header `X-API-Key` serve a **ogni** connessione, da qualsiasi rete: LAN,
+VPN, localhost, reti docker. Prima localhost, reti docker e VPN entravano senza
+chiave, e via IPv6 Docker faceva arrivare da una rete docker anche la LAN.
 
-| Origine | Auth |
+| Chiave (`arfea.yml`, sezione `controller`) | Cosa apre |
 |---|---|
-| Localhost / Docker bridge | Nessuna (trusted) |
-| VPN (10.x, 11.x) | Nessuna (trusted) |
-| LAN (192.168.x) | Header `X-API-Key` |
-| IP pubblici | Bloccato (403) |
+| `api_key` | Tutta l'API e la Web UI: tecnici, script sull'host, arfea-manager |
+| `openhab_api_key` | Solo le azioni del widget di OpenHAB: stato, avvio/riavvio/accensione dei servizi, VPN, riavvio, aggiornamenti certificati, backup, ripristino dell'ultimo backup, chiamata d'emergenza. Il resto risponde 403 |
+| nessuna | Solo `/api/health`; il resto risponde 401 |
+
+Gli IP pubblici restano bloccati (403) anche con la chiave giusta. Se una chiave
+manca, è vuota o ha il segnaposto del template (`CAMBIARE-...`), il controller
+la genera all'avvio e la scrive in `arfea.yml`; una chiave scelta a mano resta.
+La chiave di OpenHAB il controller la scrive anche in
+`openhab/userdata/arfea/controller-api-key` (9001:9001, 0600), dove la leggono le
+regole JS: solo dopo il primo avvio di OpenHAB, perché l'immagine popola la
+userdata solo se è vuota. Da riga di comando sulla centralina:
+
+```bash
+K=$(sudo sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' /opt/docker_store/arfea-controller/config/arfea.yml | head -1 | tr -d "\"'")
+curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
+```
 
 **Endpoint principali:**
 
 | Metodo | Endpoint | Funzione |
 |---|---|---|
-| GET | `/api/health` | Healthcheck (no auth) |
+| GET | `/api/health` | Healthcheck: l'unica rotta senza chiave, risponde solo `{"status":"ok"}` |
 | GET | `/api/services` · `/api/services/{n}` | Lista / stato servizio |
 | POST | `/api/services/{n}/start` · `/restart` · `/recreate` | Avvia / riavvia / ricrea |
 | PUT | `/api/services/{n}/enable` · `/disable` | Abilita / disabilita (+dipendenze) |
@@ -1740,12 +1852,14 @@ Base: `http://<IP>:8888/api` — documentazione interattiva su `http://<IP>:8888
 | POST | `/api/system/zigbee-network/new` | Rete Zigbee nuova: i dispositivi vanno riassociati (§6.6) |
 | GET | `/api/openhab/addons` | Stato del pacchetto addon offline (+ avanzamento download) |
 | POST | `/api/openhab/addons/download?force=` | Scarica il pacchetto addon (background) |
-| POST | `/api/backup/run` · GET `/status` · `/list` | Backup |
-| POST | `/api/backup/restore?backup_name=...` | Ripristino |
-| GET | `/api/backup/download/<FILE>` | Scarica un backup locale (con la API key, o col `?token=` del link) |
-| POST | `/api/backup/download-link/<FILE>` | Link a tempo (5 minuti, solo quel file) per scaricarlo dal browser |
+| POST | `/api/backup/run` · GET `/status` · `/list` | Backup (`/list` dà solo l'ultimo) |
+| POST | `/api/backup/restore[?backup_name=<ultimo>]` | Ripristino dell'ultimo backup della centralina |
 | GET/PUT | `/api/backup/config` | Destinazione WebDAV (la password non esce mai) |
-| GET/PUT | `/api/linphone/config` · GET `/status` · POST `/call?number=&message=` | Emergenza |
+| GET/PUT | `/api/linphone/config` · GET `/status` · POST `/call?number=&message=` | Emergenza (con la chiave di OpenHAB solo il numero configurato) |
+| GET | `/api/system/lan-guard` | Interfacce dei servizi: regole, servizio per servizio, mosquitto in LAN (§9.4) |
+| PUT | `/api/services/{name}/lan-access` | Eccezione `{"lan_access": true\|false\|null}` (§9.4) |
+| POST | `/api/services/{name}/lan-open` · `/lan-close` | Apertura temporanea in LAN `{"minutes": 120}` (max 480) |
+| GET | `/api/system/vpn/certificates` | Scadenza dei certificati della VPN (§9.5) |
 | GET | `/api/habapp/status` | Funzioni HABApp, versione sorgenti, stato token |
 | PUT | `/api/habapp/functions` | Sceglie le funzioni attive (ricrea HABApp) |
 | GET/PUT | `/api/habapp/params/{thermo\|irrigation\|loads}` | Configurazione impianto (YAML) |
@@ -1765,7 +1879,8 @@ Base: `http://<IP>:8888/api` — documentazione interattiva su `http://<IP>:8888
    locali vecchi**, dal più vecchio. Se non basta nemmeno così si ferma lì, con
    l'impianto acceso, e lo dice.
 1. Ferma tutti i container (tranne il controller)
-2. Crea un `tar.gz` di `/opt/docker_store`
+2. Crea un `tar.gz` di `/opt/docker_store`, **cifrato con age** (`.tar.gz.age`,
+   Redmine #771): il file in chiaro non esiste mai, nemmeno per un attimo
 3. Riavvia i container che erano attivi
 4. Carica su WebDAV (se configurato)
 
@@ -1805,24 +1920,46 @@ mezzo giga su una linea domestica sono decine di minuti. L'upload ha un tetto di
 un trasferimento che avanza a singhiozzo non fa scattare nessun timeout e resta
 appeso, bloccando anche l'aggiornamento di versione che lo aspetta.
 
-**Scaricare un backup sul PC** (dal controller 1.8.13, Redmine #302): nella
-sezione *Backup* la freccia accanto a un backup lo scarica. Il download lo fa il
-browser, con il suo avanzamento: la pagina chiede al controller un link che vale
-5 minuti e solo per quel file (`POST /api/backup/download-link/<FILE>`), perché
-un link non può portare la API key. Sotto l'elenco la pagina dice se il download
-è partito o perché no. Fino alla 1.8.12 la pagina caricava tutto il file nel
-browser prima di salvarlo: con un backup grande o una linea lenta (VPN) restava
-ferma per minuti senza un segno. Da script: `curl -H "X-API-Key: ..." -O
-http://<centralina>:8888/api/backup/download/<FILE>`.
+**Backup cifrati** (Redmine #771). L'archivio lo aprono le chiavi aziendali
+(`arfea-controller/app/keys/backup-*.pub`: principale e di riserva) e la chiave della
+centralina, che il controller genera la prima volta in
+`arfea-controller/chiave-backup/centralina.agekey` (0600) e usa per il ripristino.
+Sul WebDAV va lo stesso file cifrato. Senza `age` nell'immagine o senza una chiave
+aziendale il backup non parte, e l'impianto resta acceso. Aprire un backup a mano,
+sul PC, con la chiave aziendale:
 
-**Ripristino** (UI o `POST /api/backup/restore?backup_name=<FILE>`):
-1. Ferma tutti i container
-2. Estrae l'archivio in `/opt/docker_store`
-3. Ricarica `arfea.yml`
-4. Riavvia i servizi abilitati
+```bash
+# sul PC
+age -d -i ~/.arfea/backup-principale.key arfea-backup-XXXX.tar.gz.age | tar -tzv            # elenco
+mkdir /tmp/backup && age -d -i ~/.arfea/backup-principale.key arfea-backup-XXXX.tar.gz.age | tar -xz -C /tmp/backup
+```
 
-Se il file non è locale ma il WebDAV è configurato, viene scaricato prima del
-ripristino. La cartella `backups` resta sempre fuori dall'archivio, e così ogni
+I backup in chiaro fatti prima (`.tar.gz`) si riconoscono ancora: l'ultimo si
+ripristina, e il primo backup cifrato lo toglie dalla centralina. Quelli sul WebDAV
+vanno tolti a mano.
+
+**I backup non si scaricano** (dal controller 1.9.0, Redmine #767): contengono
+chiavi, token e password, e chi apre la Web UI o OpenHAB non deve poterli
+leggere. Il download dalla Web UI (la freccia, col link a tempo del 1.8.13, #302)
+non c'è più, e nemmeno `GET /api/backup/download/<FILE>`. La copia sul PC si fa
+con `backup-centralina.sh` (qui sotto), che passa da ssh.
+
+**Ripristino** (Web UI, widget o `POST /api/backup/restore`): si ripristina **solo
+l'ultimo backup della centralina**, quello che il controller propone. Niente nome
+scelto da fuori (se arriva un nome diverso dall'ultimo, 400), niente archivi
+caricati da fuori, niente ripristino dal WebDAV, che è in solo caricamento.
+1. Controlla tutto l'archivio, prima di fermare qualcosa: un percorso assoluto o
+   con `..` ferma il ripristino; link che puntano fuori e file speciali si saltano.
+   Un archivio cifrato si decifra al volo con la chiave della centralina, due volte
+   (controllo, poi estrazione): se è stato cambiato o tagliato, age lo scopre al
+   controllo e l'impianto non si ferma
+2. Ferma tutti i container
+3. Estrae l'archivio in `/opt/docker_store`, con proprietari e permessi, tranne la
+   cartella `arfea-controller/`: codice, `arfea.yml` con le chiavi e i backup
+   restano quelli di adesso (il log lo dice)
+4. Riavvia i servizi abilitati, anche se il ripristino si ferma a metà
+
+La cartella `backups` resta sempre fuori dall'archivio, e così ogni
 percorso in `exclude_paths`, a qualsiasi profondità. Fino al controller 1.8.4
 valeva solo per le cartelle di primo livello di `/opt/docker_store`, quindi ogni
 backup conteneva quello precedente.
@@ -1895,12 +2032,18 @@ L'archivio contiene segreti (chiavi della VPN, `/etc/shadow`, chiavi ssh).
 
 ## 9. Sicurezza
 
-**Principi:** minima superficie (solo IP privati); nessuna credenziale nei file
-OpenHAB (le regole JS chiamano da localhost); API key solo per LAN; VPN e Docker
-bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
+**Principi:** minima superficie (solo IP privati); la API key serve da qualsiasi
+rete, senza sorgenti fidate (dal 1.9.0, Redmine #765); OpenHAB ha una chiave sua
+che apre solo le azioni del widget (#766), così chi prende OpenHAB non cambia
+`arfea.yml`, device, rete o WebDAV; i backup non si scaricano e si ripristina solo
+l'ultimo (#767); reboot da remoto via OpenHAB Cloud → regola JS → controller con
+la chiave di OpenHAB. Dal 1.9.1 le interfacce dei servizi accessori si
+raggiungono solo dalla VPN (§9.4), e con la chiave di OpenHAB la chiamata
+d'emergenza va solo al numero configurato.
 
 **Checklist nuova installazione:**
-- [ ] `api_key` unica in `arfea.yml`
+- [ ] `api_key` unica in `arfea.yml` (vuota o col segnaposto la genera il
+      controller, insieme a `openhab_api_key`)
 - [ ] Credenziali WebDAV configurate, da Web UI → *Backup* o in `arfea.yml` (o
       vuote per disabilitare l'upload)
 - [ ] Porta 8888 **non** esposta su internet (no port forwarding)
@@ -1910,8 +2053,327 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
 - [ ] Con zigbee2mqtt: rete Zigbee propria, non quella predefinita (Web UI →
       *Impianto → Rete Zigbee*, §6.6)
 - [ ] Access point di emergenza: password annotata (o cambiata) e rete in
-      `192.168.0.0/16`, così dall'AP la API key resta obbligatoria (10.x e
-      172.16.x sono reti fidate, senza key: il validatore le rifiuta)
+      `192.168.0.0/16` (il validatore rifiuta 10.x e 172.16.x, che fino al 1.8.27
+      erano reti fidate senza chiave)
+- [ ] SSH solo con la chiave: «Configura chiave SSH» in arfea-manager subito dopo
+      la registrazione; entro 15 minuti la password si spegne da sola (§9.1)
+- [ ] Aggiornamenti automatici di sicurezza accesi (li accende il setup; per le
+      centraline di prima, §9.2)
+
+### 9.1 SSH solo con la chiave
+
+Dal setup (`install.sh`, Redmine #770):
+
+- la password dell'utente `openhab` è diversa per ogni centralina, generata in
+  fase 1, mostrata nel riepilogo finale e scritta in `/root/arfea-credentials.txt`.
+  Serve una volta sola, per «Configura chiave SSH» in arfea-manager;
+- già dalla fase 1: niente login di root, niente X11, `MaxAuthTries 3`, niente
+  keyboard-interactive (`sshd_config.d/00-arfea-solo-chiave.conf`), LLMNR spento;
+- la password SSH la spegne la centralina da sola: il timer
+  `arfea-ssh-chiudi-password` (ogni 15 minuti) aspetta nel log di sshd un
+  «Accepted publickey» per l'utente, cioè la prova che fa arfea-manager subito
+  dopo aver caricato la chiave, e solo allora scrive `PasswordAuthentication no`
+  in testa al file, prova `sshd -t`, ricarica e si spegne
+  (`journalctl -t arfea-ssh`). Senza un accesso con chiave non tocca niente.
+
+Per le centraline installate prima, o per controllare e forzare, dal PC:
+
+```bash
+./script/ssh-solo-chiave.sh --centralina <nome>                  # prova a vuoto
+./script/ssh-solo-chiave.sh --centralina <nome> --apply
+./script/ssh-solo-chiave.sh --tutte                               # tutto l'inventario, a vuoto
+./script/ssh-solo-chiave.sh --host <alias> --chiedi-sudo --apply  # un server, sudo con password
+./script/ssh-solo-chiave.sh --centralina <nome> --rollback --apply
+```
+
+- `--centralina` e `--tutte` prendono IP, utente e chiave dall'inventario di
+  arfea-manager (`../arfea-manager/hosts.json`); `--host` usa un alias di
+  `~/.ssh/config`.
+- Lo script entra con la chiave. Se la chiave non entra non cambia niente: va
+  installata a mano (`ssh-copy-id`).
+- Scrive `/etc/ssh/sshd_config.d/00-arfea-solo-chiave.conf`:
+  `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
+  `PermitRootLogin prohibit-password` (resta `no` dove era `no`),
+  `X11Forwarding no`, `MaxAuthTries 3`. In sshd vale il primo valore letto: il
+  file con `00-` viene prima di `50-cloud-init.conf`, che su Ubuntu riaccende
+  la password. Dove `sshd_config` non ha l'`Include` (Raspbian stretch) le
+  righe vanno in testa a `sshd_config`, fra due righe-segnaposto.
+- Prima di ricaricare sshd arma un ritorno indietro automatico di 5 minuti:
+  se la conferma dal PC non arriva (connessione caduta), l'host torna com'era
+  da solo. Dopo il reload prova una connessione **nuova** con la chiave: se non
+  entra, torna indietro subito. Le sessioni aperte non cadono.
+- Mostra chi perde l'accesso (utenti con password e senza chiave) e le sezioni
+  `Match` che riaccendono la password per qualcuno: quelle non le tocca, e il
+  riepilogo dice «fatto, da vedere». Su un host che non è una centralina (un
+  Nextcloud), se qualcuno perde l'accesso non cambia niente senza
+  `--conferma-utenti`.
+- Salta gli host senza OpenSSH (i router con dropbear). Con più host e
+  `--apply` si ferma al primo errore (`--continua` per andare avanti).
+
+Con `MaxAuthTries 3` un client che prova tante chiavi una dopo l'altra resta
+fuori: negli alias di `~/.ssh/config` serve `IdentitiesOnly yes`. La cartella
+`~/.ssh` del PC (chiavi e `config`) apre tutta la flotta: permessi 700 per la
+cartella e 600 per le chiavi, e una copia cifrata fuori dal PC.
+
+### 9.2 Aggiornamenti di sicurezza del sistema
+
+Le centraline non avevano aggiornamenti di sicurezza automatici (Redmine #776).
+Le nuove li ricevono dal setup (`install.sh` fase 2; sulle
+Raspberry `preparaArfea-raspberry.sh`, a fine fase 2). Per quelle già installate,
+dal PC:
+
+```bash
+./script/sicurezza-centraline.sh aggiornamenti --tutte                    # prova a vuoto
+./script/sicurezza-centraline.sh aggiornamenti --centralina <nome> --apply
+./script/sicurezza-centraline.sh aggiornamenti --centralina <nome> --rollback --apply
+```
+
+- **Solo sicurezza:** unattended-upgrades con le sole origini di sicurezza della
+  distribuzione (Ubuntu `-security` ed ESM, Debian-Security), in
+  `/etc/apt/apt.conf.d/52arfea-aggiornamenti-sicurezza`.
+- **Esclusi** anche quando arriva una correzione di sicurezza:
+  - Docker: riavvia il demone e tutti i container;
+  - kernel, firmware, dtb, u-boot, initramfs: un boot rotto non si recupera da remoto;
+  - openvpn: è l'unica strada per arrivare alla centralina;
+  - rete e firewall: NetworkManager, wpasupplicant, hostapd, dnsmasq, ufw, nftables;
+  - apparmor e cloud-init;
+  - Java, MariaDB, lighttpd, PHP e mosquitto nativi: servizi di produzione che non si
+    riavviano da soli.
+
+  Questi si aggiornano a mano, quando c'è qualcuno a seguirli.
+- **Mai riavvii automatici.** needrestart, durante gli aggiornamenti automatici,
+  elenca soltanto.
+- **Cadenza:** ogni giorno; sulle Raspberry ogni settimana, per le scritture sulla
+  microSD (i timer di apt spenti dalla fase 1 vengono riaccesi).
+- **Fuori supporto:** Debian bullseye (dal 09/2026 l'archivio di sicurezza non è più
+  su `deb.debian.org`: apt dà 404) e stretch si segnalano e si saltano. Lo stesso per
+  Raspbian, che non ha un archivio di sicurezza separato. Ubuntu 20.04 è fuori dal
+  supporto standard: le correzioni arrivano solo con Ubuntu Pro (ESM). Va aggiornato
+  il sistema.
+
+La prova a vuoto mostra per ogni host:
+- il sistema e fino a quando è supportato;
+- se c'è già unattended-upgrades con la config di serie, che non ha esclusioni e può
+  aggiornare docker.io o il kernel;
+- quali aggiornamenti di sicurezza si installerebbero oggi e quali resterebbero esclusi.
+
+### 9.3 Rilievo di sicurezza degli impianti migrati
+
+La migrazione (`migrate-to-controller.sh`) dal 18/11/2026 fa questo da sola:
+- cambia le password banali di OpenHAB;
+- ferma Samba, che sul controller non c'è più (§6.2);
+- porta utenti e ACL di un mosquitto nativo;
+- toglie ogni docker-socket-proxy.
+
+Sugli impianti migrati prima, gli stessi problemi si trovano **senza toccare niente**:
+
+```bash
+./script/sicurezza-centraline.sh rilievo --tutte
+```
+
+Per ogni host segnala:
+- **OpenHAB**: utenti con password banale. Si confronta l'hash di `users.json`,
+  senza provare ad accedere;
+- **Samba** acceso con guest;
+- **mosquitto** anonimo dove il nativo di prima aveva la password;
+- **docker-socket-proxy** ancora presente;
+- **chiavi private dentro `openhab/conf`** (solo i nomi dei file, mai il
+  contenuto): su un impianto c'era una copia della config OpenVPN con la chiave;
+- **servizi `openvpn@<nome>` abilitati senza il loro file di config**: ripartono
+  all'infinito e riempiono il journal. Si spengono con
+  `sudo systemctl disable --now openvpn@<nome>`;
+- sistema fuori supporto e aggiornamenti automatici di serie senza esclusioni.
+
+Le correzioni si decidono impianto per impianto: in produzione si avvisa, non si
+tocca. Per due problemi c'è un'azione dello stesso script, con la prova a vuoto
+per default.
+
+#### Password banali di OpenHAB
+
+```bash
+./script/sicurezza-centraline.sh password-openhab --tutte            # prova a vuoto
+./script/sicurezza-centraline.sh password-openhab --centralina <nome> --apply
+```
+
+La prova a vuoto elenca gli utenti con password banale e controlla che la
+console Karaf di OpenHAB risponda. Con `--apply` (Redmine #799), per ognuno:
+- password nuova casuale (20 caratteri) dalla console Karaf, con OpenHAB acceso:
+  niente riavvio;
+- controllo sull'hash di `users.json` che la password nuova sia quella giusta;
+- sessioni di quell'utente chiuse: chi era entrato nella Main UI deve rientrare.
+  I token API restano (li usano HABApp, il controller e gli script);
+- la password va in `/opt/docker_store/arfea-controller/.credentials` (0600) e
+  sul PC in `~/.arfea/password-openhab.txt` (0600). A schermo non compare.
+
+Chi entrava con la password vecchia (un tecnico, l'app del cliente con l'admin)
+deve usare quella nuova. Se la console Karaf ha una password diversa da quella
+di serie, l'azione si ferma senza cambiare niente.
+
+#### Cartelle `.deleted`
+
+```bash
+./script/sicurezza-centraline.sh cestini --tutte                     # prova a vuoto
+./script/sicurezza-centraline.sh cestini --tutte --apply
+```
+
+Una cartella `.deleted` è un vecchio cestino: niente la usa, ma OpenHAB legge
+quello che sta sotto `conf/` e il backup se la porta dietro. Su un impianto in
+`openhab/conf/.deleted/scripts` c'era una config OpenVPN con la chiave privata
+(Redmine #797). Si cercano in `/opt/docker_store`, `/etc/openhab*`,
+`/var/lib/openhab*` e `/srv`. La prova a vuoto dice per ognuna quanti file,
+quanto pesa, se ci sono chiavi private, e i cinque file più recenti. Con
+`--apply` le cancella e lo scrive nel journal (`journalctl -t arfea-sicurezza`).
+
+### 9.4 Interfacce dei servizi solo dalla VPN
+
+Dal controller 1.9.1 (Redmine #769) le pagine e le API di zwave-js-ui (8091 e il
+websocket 3000), zigbee2mqtt (8090), Node-RED (1880) e otbr (8088, 8081) si
+raggiungono solo dalla VPN, dalla centralina e dai container. Dalla LAN la
+connessione viene rifiutata. Quelle pagine non chiedono password, e da lì si
+comandano i dispositivi, si leggono le chiavi delle reti Z-Wave e Zigbee e si
+esegue codice nel container.
+
+- **Dove si vede:** Web UI → *Rete → Interfacce dei servizi*. Per ogni servizio
+  le porte (ricavate da arfea.yml) e lo stato: *solo VPN*, *aperta in LAN*,
+  *aperta in LAN fino alle …*.
+- **Eccezione fissa:** per un servizio che il cliente usa dalla LAN (per esempio
+  una dashboard di Node-RED) si sceglie *aperta in LAN*: in arfea.yml diventa
+  `lan_access: true`. *Predefinito* toglie la chiave. Va decisa **prima**
+  dell'aggiornamento alla 1.9.1 sugli impianti dove serve.
+- **Apertura temporanea:** *Apri 2 ore*, per un intervento sul posto senza VPN.
+  Si chiude da sola (o con *Chiudi*).
+- **Senza VPN e senza Web UI:** un tunnel SSH con la chiave,
+  `ssh -L 8091:127.0.0.1:8091 <utente>@<centralina>`, poi `http://localhost:8091`.
+- **Mosquitto (1883, 8883):** sugli impianti esistenti resta aperto in LAN, come
+  prima, perché ci possono essere dispositivi MQTT in LAN (Shelly, Tasmota, …). Se
+  è aperto senza password la Web UI lo segnala e mostra i client LAN visti nelle
+  ultime 24 ore. Senza client LAN si può mettere *solo VPN*; con client LAN serve
+  una password (`password_file`), da fare a mano coi dispositivi davanti. Le
+  installazioni nuove lo hanno chiuso (`lan_access: false` nel template); la
+  migrazione (`migrate-to-controller.sh`) lo lascia aperto.
+- **otbr:** è in rete host, e le porte si leggono dalle variabili
+  `OT_WEB_LISTEN_PORT` e `OT_REST_LISTEN_PORT` del servizio. La seconda è nel
+  template dalla 1.9.1: dove otbr è già installato va aggiunta a mano
+  (`OT_REST_LISTEN_PORT: "8081"`, il valore di serie), se no l'API REST di otbr
+  resta aperta in LAN.
+- **Come funziona:** catene `ARFEA-LAN` e `ARFEA-LAN-IN` di iptables e
+  ip6tables sull'host, controllate ogni minuto (`iptables -S ARFEA-LAN`). Il
+  controller ha bisogno di `NET_ADMIN` (nel `docker-compose.yml` dal 1.9.1, arriva
+  col self-update).
+- **«REJECT non disponibile nel kernel … chiuse con DROP»:** le porte sono
+  chiuse lo stesso, ma chi prova dalla LAN aspetta invece di avere subito un
+  rifiuto. Succede quando il kernel è stato aggiornato e la centralina non è
+  ripartita: i moduli del kernel in uso non sono più su disco (`ls
+  /lib/modules/$(uname -r)` non esiste), e un modulo mai caricato, come
+  `ipt_REJECT`, non si carica più. Al primo riavvio, a impianto libero, torna
+  REJECT. Fino al controller 1.9.6 in quel caso le regole non entravano e le
+  porte restavano aperte alla LAN, con l'errore «Try \`iptables-restore -h'
+  …», che non dice la causa (Redmine #805).
+- **«RULE_INSERT failed (Invalid argument): rule in chain INPUT»** (fino al
+  controller 1.9.6): ODROID-C4 col kernel 4.9 e iptables 1.8.7 su nf_tables. Il
+  kernel rifiuta il salto da INPUT verso una catena che ha già le regole con le
+  porte. Dal 1.9.7 il controller mette il salto prima delle regole. Un riavvio
+  non serve e non basta: serve il 1.9.7 (Redmine #805).
+
+### 9.5 Scadenza del certificato VPN
+
+La VPN è l'unica strada per arrivare alla centralina: quando il suo certificato
+(o la CA) scade, la centralina esce dalla VPN. Dal 1.9.1 (Redmine #782) il
+controller legge la config del client OpenVPN e avvisa sotto i 60 giorni: Web
+UI (*Rete → Interfacce dei servizi* e *Da guardare*), log, item
+`arfea_vpn_cert_days` in OpenHAB, `GET /api/system/vpn/certificates`. Non vede
+il lato server: CA, certificato del server e CRL si controllano sul server VPN.
+
+### 9.6 Samba e ser2net tolti da tutte le centraline
+
+Dal 19/11/2026 (Redmine #807) Samba e ser2net non ci sono più, su nessuna
+centralina. Samba condivideva in scrittura la cartella `conf` di OpenHAB: dalla LAN
+si scrivevano regole, cioè si eseguiva codice. ser2net metteva la porta seriale
+(Z-Wave, Modbus, XBee) in rete sulla 1470, senza password. I file di OpenHAB si
+raggiungono via SSH/SFTP.
+
+```bash
+./script/sicurezza-centraline.sh servizi-vecchi --tutte            # prova a vuoto
+./script/sicurezza-centraline.sh servizi-vecchi --tutte --apply
+```
+
+La prova a vuoto dice cosa c'è, se è acceso e **chi è collegato adesso**. Con
+`--apply`:
+- le config vanno in `/var/backups/arfea-servizi-<data>/`;
+- i servizi si spengono e si disabilitano, i pacchetti si tolgono con `purge`
+  (basta dpkg, senza rete). Se apt non va, i servizi restano spenti e mascherati;
+- un servizio con un client collegato in quel momento **non si toglie**: il
+  riepilogo lo dice, e si decide. `--forza` lo toglie lo stesso;
+- il Samba del controller lo toglie la release 2026.11.02; un container samba del
+  vecchio docker-compose si ferma e si cancella, ma va tolto anche dal
+  `docker-compose.yml`.
+
+### 9.7 Centraline con OpenHAB 2 nativo (senza controller)
+
+Le Raspberry e le ODROID XU4 con openHABian e OpenHAB 2.x nativo (Redmine #802)
+non si possono aggiornare: Raspbian 9 o Ubuntu 18.04, armv7, 1 GB. La sicurezza
+si fa chiudendo, col pacchetto `oh2`:
+
+```bash
+./script/sicurezza-centraline.sh oh2 --tutte                        # prova a vuoto
+./script/sicurezza-centraline.sh oh2 --centralina <nome> --apply    # una centralina
+./script/sicurezza-centraline.sh oh2 --centralina <nome> --parte log4j --apply
+```
+
+Il pacchetto fa tre cose, con **un solo riavvio** di OpenHAB (qualche minuto fermo
+su una Raspberry 3). Sulle centraline col controller non fa niente.
+
+1. **Log4Shell** (#806). OpenHAB 2 ha dentro log4j 2.8.2 (OpenHAB 2.3) o 2.12.1
+   (2.5): basta che scriva nel log un testo scelto da fuori, per esempio un comando
+   arrivato dal cloud, e apre una connessione verso un server dell'attaccante. Con
+   la Java 8u152 delle Raspberry quel server gli fa eseguire codice, e l'utente
+   `openhab` ha `sudo` su tutto. Si toglie la classe `JndiLookup.class` dal jar,
+   sia dalla copia di sistema sia da quella nella cache di Karaf (gli originali in
+   `/var/backups/arfea-log4shell/`). Provato su OpenHAB 2.3 e 2.5 in docker: prima
+   un comando con `${jndi:ldap://…}` faceva due connessioni LDAP, dopo nessuna,
+   anche con le varianti mascherate. I jar con log4j di altri programmi si
+   segnalano e basta.
+2. **OpenHAB dietro un filtro** (#809, #825). OpenHAB 2 non ha password: dalla
+   LAN chiunque creava una regola. OpenHAB resta sulla **8080**, ma ascolta solo
+   su `127.0.0.1` (`OPENHAB_HTTP_ADDRESS` in `/etc/default/openhab2`, copia in
+   `/var/backups/arfea-openhab-proxy/`). Le connessioni da fuori alla 8080 il
+   kernel le gira (REDIRECT, `arfea-openhab-proxy-rinvio`) a un nginx suo sulla
+   18080, il servizio `arfea-openhab-proxy` (config in `/etc/arfea/openhab-proxy/`):
+   - dalla VPN dei tecnici (11.8.0.0/24) passa tutto; la centralina che chiama se
+     stessa (localhost o il suo IP) va dritta a OpenHAB;
+   - dalla LAN solo l'uso: pagine (Basic UI, Classic UI, HABPanel), app, item
+     (comandi e stato), sitemap, eventi, grafici, icone. Paper UI, HABmin, thing,
+     regole, addon e servizi rispondono 403;
+   - per il cliente non cambia niente: indirizzo `http://<ip>:8080`, ricerca
+     automatica dell'app, link nelle risposte;
+   - il **nginx di openHABian** (80/443 con la password, che inoltra a
+     localhost:8080) sarebbe una strada senza filtro: si spegne e i suoi siti
+     vanno in `/var/backups/arfea-openhab-proxy/nginx-sistema/` (copia di tutto
+     `/etc/nginx` accanto). Il programma nginx resta: lo usa il filtro. Sulla
+     flotta quel sito non lo usava nessuno (log vuoti);
+   - con ufw acceso le connessioni rinviate passano (ufw vedrebbe la 18080) solo
+     se ufw apriva la 8080 a tutti; se no lo script si ferma e non cambia niente;
+   - dopo il riavvio si prova da solo: richieste finte dalla LAN e dalla VPN al
+     filtro, e un client finto in un namespace di rete che chiama la 8080 come un
+     telefono in LAN. Se non va, rimette tutto com'era, nginx di prima compreso;
+   - il rinvio lo rimette il servizio a ogni avvio e un timer ogni 10 minuti. Se
+     manca, OpenHAB da fuori non risponde (resta chiuso, non aperto).
+
+   Cosa cambia: `http://<ip>` e `https://<ip>` (il sito di openHABian) e
+   `https://<ip>:8443` dalla LAN non vanno più. Le richieste rifiutate finiscono
+   in `/var/log/arfea-openhab-proxy-negati.log`. Per rimettere com'era una
+   centralina: `./script/sicurezza-centraline.sh oh2 --centralina <nome> --parte
+   nginx --togli --apply` (un riavvio di OpenHAB).
+3. **Firewall** (#808). Dalla LAN si chiudono porte precise: Samba (139, 445) e
+   ser2net (1470) se tornassero, language server di OpenHAB (5007), OpenHAB in
+   https (8443), Karaf (8101), frontail (9001), Node-RED (1880, solo se non c'è
+   la dashboard). Il resto resta com'è. VPN e centralina passano sempre.
+   IPv4 e IPv6, catena `ARFEA-OH2`, rimessa a ogni avvio e controllata ogni 10
+   minuti. Applicandolo si arma il ritorno indietro: lo script dal PC conferma con
+   una connessione SSH **nuova**; se non entra, dopo 5 minuti il firewall si toglie
+   da solo. Per toglierlo a mano: `--parte firewall --togli --apply` dal PC,
+   oppure sulla centralina `sudo /usr/local/sbin/arfea-firewall-oh2 ritorno`
+   (toglie la catena e spegne servizio e timer).
 
 ---
 
@@ -1925,6 +2387,16 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
   non raggiungibile ([§4.6](#46-adozione-su-centraline-già-in-produzione)).
 - **Nessun pulsante "Applica aggiornamento"** → widget non importato
   (`POST /api/system/import-ui`) o nessun aggiornamento disponibile.
+- **Controller fermo alla versione di prima, coi file di quella nuova su disco**
+  (nel log `Unit arfea-selfupdate.service already exists`, nella Web UI le
+  regole delle interfacce mai applicate) → fino al 1.9.6, se una versione nuova
+  esce mentre una centralina sta finendo l'aggiornamento precedente, il
+  controller resta fermo a metà avvio: niente firewall, watchdog della rete e
+  riparazioni. Si sblocca con *Aggiorna controller* o riavviando il controller
+  (`docker restart arfea-controller`): finisce l'aggiornamento. Dal 1.9.7 parte
+  normale e fa l'aggiornamento nuovo appena finisce il primo (Redmine #811).
+  Fra due pubblicazioni del controller, aspetta che la flotta abbia finito la
+  prima.
 - **Upgrade fallito** → lo stato riporta l'errore, i tag immagine vengono
   ripristinati e resta un backup: `POST /api/backup/restore?backup_name=...`.
 - **L'upgrade "torna indietro" da solo (downgrade)** → risolto dalla 1.4.0. Prima,
@@ -1944,9 +2416,13 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
   ```bash
   ./script/ripara-controller.sh --centralina <alias>            # diagnosi, non tocca nulla
   ./script/ripara-controller.sh --centralina <alias> --apply    # ripristino
-  # centralina senza linea: --tarball ota/arfea-controller.tar.xz
+  # centralina senza linea: --tarball ota/arfea-controller.tar.xz (con il .minisig accanto)
   # sulla centralina, senza PC: sudo bash ripara-controller.sh --qui [--apply]
   ```
+  Il tarball deve avere una firma valida (Redmine #772): dal PC lo scarica e lo
+  verifica il PC, che manda alla centralina solo un tarball controllato; con `--qui`
+  serve `minisign` sull'host. `--senza-firma` salta il controllo, solo se si sa cosa
+  si fa (per esempio con tutte le chiavi OTA perse, SICUREZZA.md §7.3).
   Riscarica il tarball, lo controlla, rimette file e skeleton senza toccare
   `config/`, ricostruisce in un'unità systemd e verifica immagine, health e
   versione. Il container perso resta come cartella in `/var/lib/docker/containers`:
@@ -1979,14 +2455,14 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
 
 - **Il controller non parte** → `docker compose logs arfea-controller`. Causa
   comune: errore di sintassi in `arfea.yml`.
-- **Un servizio non si avvia** → `curl localhost:8888/api/services/<nome>`,
+- **Un servizio non si avvia** → `curl -H "X-API-Key: $K" localhost:8888/api/services/<nome>`,
   controlla `state`. Se un **device USB mappato non è presente sull'host**, la
   creazione del container fallisce.
 - **Servizio abilitato ma senza container** (`docker ps -a` non lo elenca) → fino al
   controller 1.8.13 succedeva quando due operazioni sullo stesso servizio si
   sovrapponevano (all'avvio il controller ricreava HABApp mentre un'altra chiamata lo
   avviava): «Conflitto nome», poi «Cleanup fallito ... 404», e nessuno lo ricreava,
-  nemmeno l'aggiornamento di versione. Rimedio: `curl -X POST
+  nemmeno l'aggiornamento di versione. Rimedio: `curl -H "X-API-Key: $K" -X POST
   localhost:8888/api/services/<nome>/start`. Dal 1.8.14 le operazioni sullo stesso
   servizio si mettono in fila e un container già sparito non ferma la creazione
   (Redmine #331).
@@ -1998,6 +2474,9 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
     ricreato (#330);
   - HABApp col broker MQTT su `localhost` (era quello nativo) → `mosquitto`, dal 1.8.15
     (#339);
+  - `config.yml` di HABApp nel formato del vecchio HABApp (`client_id`, topic MQTT con
+    la QoS vuota), che HABApp 26 rifiuta → formato nuovo con lo stesso significato, e
+    HABApp riavviato, dal 1.9.8 (#828);
   - regole HABApp superate (`rules/aasystem/time.py` e, dal 1.8.23, `rules/aasystem/arfea.py`)
     → messe da parte come `<file>.obsoleto`, se `arfea_system.js` è a bordo (#241, #519).
     Fino al 1.8.22 `arfea.py` invece si correggeva, perché non si fermasse su
@@ -2027,7 +2506,7 @@ bridge trusted; reboot da remoto via OpenHAB Cloud → regola JS → localhost.
     aspetta l'avvio: la guarda il watchdog della rete, anche senza wifi
     ([§6.11](#611-rete-lan-wifi-e-access-point)).
 
-  Cosa ha fatto: `curl localhost:8888/api/system/repairs` (ultime 50) e nel log del
+  Cosa ha fatto: `curl -H "X-API-Key: $K" localhost:8888/api/system/repairs` (ultime 50) e nel log del
   controller le righe «Riparazione automatica». Il pacchetto addon dal 1.8.14 parte 10
   minuti dopo l'avvio e vuole 1 GB libero oltre al doppio del kar (#323).
 - **OpenHAB non comunica col controller** →
@@ -2149,6 +2628,8 @@ all'hardware:
 ├── MANIFEST.sha256        # sha256 di ogni file del tarball (1.8.16)
 ├── script/arfea-controller-guard.sh  # guardiano: il controller lo installa in
 │                                     # /usr/local/sbin con un timer ogni 5 minuti
+├── script/pulizia-post-migrazione.sh # pulizia del disco: il controller la lancia
+│                                     # sull'host a fine aggiornamento di versione
 ├── backups/               # archivi backup tar.gz
 ├── migrations/            # script di migrazione per versione
 └── app/
@@ -2158,7 +2639,6 @@ all'hardware:
     ├── docker_manager.py  # lifecycle container Docker
     ├── backup.py          # backup/restore + WebDAV
     ├── ota_install.py     # installazione OTA che regge un'interruzione di corrente, guardiano
-    ├── download_links.py  # link a tempo per i download dal browser
     └── static/index.html  # web UI
 ```
 
@@ -2168,7 +2648,8 @@ all'hardware:
 |---|---|
 | [script/install.sh](script/install.sh) | Installer autonomo del controller (host già preparato) |
 | [script/migrate-to-controller.sh](script/migrate-to-controller.sh) | Migra una centralina esistente (docker-compose o OpenHAB nativo) → controller |
-| [script/build-update-tarball.sh](script/build-update-tarball.sh) | Genera `arfea-controller.tar.xz` (con `MANIFEST.sha256`) |
+| [script/build-update-tarball.sh](script/build-update-tarball.sh) | Genera `arfea-controller.tar.xz` (con `MANIFEST.sha256`) e la sua firma `.minisig` |
+| [script/ota-firma.sh](script/ota-firma.sh) | Funzioni di firma e verifica minisign, incluse dagli script di build e da `publish-ota.sh` |
 | [script/ripara-controller.sh](script/ripara-controller.sh) | Diagnosi e ripristino del controller su una centralina, dal PC |
 | [script/arfea-controller-guard.sh](script/arfea-controller-guard.sh) | Guardiano del controller sull'host (rebuild del self-update, controllo ogni 5 minuti) |
 | [ota/releases.json](ota/releases.json) | Template manifest versioni certificate |

@@ -1,0 +1,10 @@
+# Volumi da togliere dagli impianti all'apply di questa release (Redmine #773).
+# Li toglie il controller (dal 1.9.1) e ricrea il servizio: la release deve
+# avere controller_min "1.9.1".
+#
+# /etc/openvpn nel container di OpenHAB: nessuno lo usa (lo skeleton, le regole
+# e il codice HABApp non lo nominano), ma ci sono le chiavi della VPN, e chi
+# esegue codice in OpenHAB le leggeva. Se un file di openhab/conf dell'impianto
+# nomina /etc/openvpn, il volume resta e il log lo dice.
+openhab:
+  - /etc/openvpn:/etc/openvpn

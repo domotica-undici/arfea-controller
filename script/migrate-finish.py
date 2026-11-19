@@ -30,10 +30,30 @@ O = "http://127.0.0.1:8080/rest"
 TOKEN_NAME = "arfeamigrazione"      # niente trattini: Karaf li rifiuta nel nome
 
 
+YML = "/opt/docker_store/arfea-controller/config/arfea.yml"
+
+
+def ctrl_key():
+    """Chiave del controller da arfea.yml: dal 1.9.0 la vuole anche da 127.0.0.1
+    (Redmine #765), e la genera al primo avvio. Senza PyYAML, che sull'host
+    puo' mancare. Un controller piu' vecchio ignora l'header."""
+    try:
+        with open(YML) as f:
+            for line in f:
+                m = re.match(r"\s*api_key:\s*(.*)$", line)
+                if m:
+                    return m.group(1).split(" #")[0].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
 def http(method, url, body=None, tok=None, timeout=30):
     h = {"Content-Type": "application/json"}
     if tok:
         h["Authorization"] = "Bearer " + tok
+    if url.startswith(C):
+        h["X-API-Key"] = ctrl_key()
     data = None if body is None else json.dumps(body).encode()
     try:
         with urllib.request.urlopen(urllib.request.Request(url, method=method, data=data, headers=h),

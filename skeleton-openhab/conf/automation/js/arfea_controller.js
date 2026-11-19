@@ -11,18 +11,51 @@ var logger = Java.type('org.slf4j.LoggerFactory').getLogger('org.openhab.rule.ar
 var BASE_URL = 'http://localhost:8888/api';
 var TIMEOUT = 15000;
 
-// OpenHAB calls from localhost — no API key needed (controller trusts localhost)
+// Dal controller 1.9.0 la chiave serve anche da localhost (Redmine #765). Le
+// regole usano la chiave LIMITATA di OpenHAB, che vale solo per le azioni del
+// widget (#766): il controller la scrive in userdata/arfea/controller-api-key
+// (9001:9001, 0600). Un controller piu' vecchio ignora l'header.
+var KEY_FILE = (Java.type('java.lang.System').getProperty('openhab.userdata') || '/openhab/userdata')
+  + '/arfea/controller-api-key';
+var keyMissingLogged = false;
+
+function apiKey() {
+  try {
+    var Files = Java.type('java.nio.file.Files');
+    var Paths = Java.type('java.nio.file.Paths');
+    var k = String(Files.readString(Paths.get(KEY_FILE))).trim();
+    keyMissingLogged = false;
+    return k;
+  } catch (e) {
+    if (!keyMissingLogged) {
+      // Subito dopo l'avvio del controller il file puo' non esserci ancora:
+      // lo scrive pochi secondi dopo (e alla prima installazione dopo il primo
+      // avvio di OpenHAB).
+      logger.warn('ARFEA: chiave del controller non leggibile in {}: {}', KEY_FILE, String(e));
+      keyMissingLogged = true;
+    }
+    return '';
+  }
+}
+
+function apiHeaders() {
+  var h = new (Java.type('java.util.HashMap'))();
+  h.put('X-API-Key', apiKey());
+  return h;
+}
+
 function httpGet(path) {
-  return HTTP.sendHttpGetRequest(BASE_URL + path, TIMEOUT);
+  return HTTP.sendHttpGetRequest(BASE_URL + path, apiHeaders(), TIMEOUT);
 }
 function httpPost(path) {
-  return HTTP.sendHttpPostRequest(BASE_URL + path, 'application/json', '', TIMEOUT);
+  return HTTP.sendHttpPostRequest(BASE_URL + path, 'application/json', '', apiHeaders(), TIMEOUT);
 }
 function httpPostJson(path, obj) {
-  return HTTP.sendHttpPostRequest(BASE_URL + path, 'application/json', JSON.stringify(obj), TIMEOUT);
+  return HTTP.sendHttpPostRequest(BASE_URL + path, 'application/json', JSON.stringify(obj),
+    apiHeaders(), TIMEOUT);
 }
 function httpPut(path) {
-  return HTTP.sendHttpPutRequest(BASE_URL + path, 'application/json', '', TIMEOUT);
+  return HTTP.sendHttpPutRequest(BASE_URL + path, 'application/json', '', apiHeaders(), TIMEOUT);
 }
 
 // Contesto passato dal widget (actionRuleContext) quando la regola parte con
@@ -76,7 +109,6 @@ function itemState(name) {
 // Map service names in arfea.yml → item name fragments
 var SERVICE_ITEM_MAP = {
   'openhab':      'openhab',
-  'samba':        'samba',
   'mosquitto':    'mosquitto',
   'habapp':       'habapp',
   'zwave-js-ui':  'zwave',
@@ -322,15 +354,30 @@ rules.JSRule({
 // Action functions
 // ─────────────────────────────────────────────────────────────
 
+// Il nome del servizio arriva dal contesto del widget, cioe' da chiunque
+// possa lanciare la regola: solo i servizi noti, e codificato nell'URL
+// (Redmine #766). Prima "openhab/recreate?" diventava un recreate.
+function serviceTarget(target) {
+  if (!Object.prototype.hasOwnProperty.call(SERVICE_ITEM_MAP, target)) {
+    logger.warn('ARFEA: servizio sconosciuto "{}", azione ignorata', target);
+    return '';
+  }
+  return encodeURIComponent(target);
+}
+
 function doStart(target) {
-  var response = httpPost('/services/' + target + '/start');
+  var t = serviceTarget(target);
+  if (!t) return;
+  var response = httpPost('/services/' + t + '/start');
   logger.info('Start {}: {}', target, response);
   java.lang.Thread.sleep(3000);
   refreshServiceStatus(target);
 }
 
 function doRestart(target) {
-  var response = httpPost('/services/' + target + '/restart');
+  var t = serviceTarget(target);
+  if (!t) return;
+  var response = httpPost('/services/' + t + '/restart');
   logger.info('Restart {}: {}', target, response);
   // Refresh status after a short delay to let container restart
   java.lang.Thread.sleep(3000);
@@ -338,13 +385,17 @@ function doRestart(target) {
 }
 
 function doEnable(target) {
-  var response = httpPut('/services/' + target + '/enable');
+  var t = serviceTarget(target);
+  if (!t) return;
+  var response = httpPut('/services/' + t + '/enable');
   logger.info('Enable {}: {}', target, response);
   refreshAll();
 }
 
 function doDisable(target) {
-  var response = httpPut('/services/' + target + '/disable');
+  var t = serviceTarget(target);
+  if (!t) return;
+  var response = httpPut('/services/' + t + '/disable');
   logger.info('Disable {}: {}', target, response);
   refreshAll();
 }
@@ -357,16 +408,35 @@ function toggleService(serviceName, command) {
   }
 }
 
+// Si ripristina solo l'ultimo backup della centralina (Redmine #767). Il nome,
+// se c'e', deve essere il suo: il controller rifiuta gli altri. "ultimo" o
+// "latest" = l'ultimo, qualunque sia.
 function doRestore(backupName) {
   if (!backupName) {
-    logger.warn('ARFEA: no backup name specified for restore');
+    logger.warn('ARFEA: ripristino senza nome del backup, ignorato');
     return;
   }
+  var latest = /^(ultimo|latest)$/i.test(backupName);
   items.getItem('arfea_backup_state').postUpdate('running');
-  items.getItem('arfea_backup_message').postUpdate('Ripristino in corso da: ' + backupName);
+  items.getItem('arfea_backup_message').postUpdate('Ripristino in corso da: ' +
+    (latest ? 'ultimo backup' : backupName));
 
-  var response = httpPost('/backup/restore?backup_name=' + encodeURIComponent(backupName));
+  var response = httpPost('/backup/restore' +
+    (latest ? '' : '?backup_name=' + encodeURIComponent(backupName)));
   logger.info('Restore started: {}', response);
+  var refused = '';
+  try {
+    var res = response ? JSON.parse(response) : null;
+    if (!res) refused = 'il controller non risponde';
+    else if (res.detail) refused = String(res.detail);
+  } catch (e) {
+    refused = 'risposta non valida del controller';
+  }
+  if (refused) {
+    items.getItem('arfea_backup_state').postUpdate('failed');
+    items.getItem('arfea_backup_message').postUpdate('Ripristino rifiutato: ' + refused);
+    return;
+  }
   pollBackupStatus();
 }
 
@@ -725,6 +795,12 @@ function refreshVpnStatus() {
 
     var vpn = JSON.parse(response);
     items.getItem('arfea_vpn_active').postUpdate(vpn.active ? 'ON' : 'OFF');
+    // Giorni alla scadenza del certificato della VPN (Redmine #782): sotto i 60
+    // il controller avvisa. Item assente sugli impianti col file items di prima.
+    try {
+      var days = items.getItem('arfea_vpn_cert_days', true);
+      if (days) days.postUpdate(vpn.cert_days === null || vpn.cert_days === undefined ? 'NULL' : String(vpn.cert_days));
+    } catch (e2) { /* item assente */ }
   } catch (e) {
     logger.error('ARFEA refreshVpnStatus failed: {}', e.message);
   }

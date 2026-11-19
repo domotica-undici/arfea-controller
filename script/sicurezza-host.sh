@@ -1,0 +1,727 @@
+#!/bin/bash
+###############################################################################
+# sicurezza-host.sh: gira SULLA centralina, da root (Redmine #776, #779).
+#
+#   sicurezza-host.sh aggiornamenti rilievo     # cosa c'e' oggi, cosa si installerebbe
+#   sicurezza-host.sh aggiornamenti applica     # aggiornamenti automatici solo di sicurezza
+#   sicurezza-host.sh aggiornamenti rollback-rilievo | rollback
+#   sicurezza-host.sh rilievo                   # sola lettura: problemi rimasti dal vecchio stack
+#   sicurezza-host.sh cestini rilievo|cancella  # cartelle .deleted nei dati (Redmine #797)
+#   sicurezza-host.sh password-openhab rilievo|applica  # password banali di OpenHAB (#799)
+#   sicurezza-host.sh servizi-vecchi rilievo|togli [forza]  # Samba e ser2net (#807)
+#
+# La copia sull'host sicurezza-centraline.sh (dal PC, per la flotta); la lanciano
+# anche install.sh e preparaArfea-raspberry.sh nelle installazioni
+# nuove. La config degli aggiornamenti sta solo qui.
+#
+# AGGIORNAMENTI. Si installa unattended-upgrades e lo si limita agli archivi di
+# sicurezza della distribuzione (Ubuntu -security ed ESM, Debian-Security), con
+# un file in /etc/apt/apt.conf.d che azzera le origini di serie (#clear) e mette
+# le nostre. Restano fuori, anche se arriva un aggiornamento di sicurezza:
+#   - Docker (docker-ce, docker.io, containerd, runc, buildx, compose): un
+#     aggiornamento riavvia il demone e con lui tutti i container; col docker.io
+#     di Ubuntu il client nuovo non parla col demone vecchio finche' qualcuno non
+#     lo riavvia a mano;
+#   - kernel, firmware, dtb, u-boot, initramfs, busybox, grub, pacchetti di
+#     Armbian e della Raspberry: un kernel o un initrd sbagliato non fa ripartire
+#     la centralina (sulle C4 col kernel 4.9 l'initrd va in lz4, Redmine #397);
+#   - openvpn: la VPN e' l'unica strada per arrivare alla centralina;
+#   - NetworkManager, wpasupplicant, hostapd, dnsmasq, netplan, ufw, nftables,
+#     apparmor, cloud-init: riavviati, possono far cadere rete, access point,
+#     firewall o le regole di Docker;
+#   - Java, MariaDB/MySQL, lighttpd, PHP, mosquitto nativi (Undici e OpenHAB
+#     nativi): un servizio di produzione non si riavvia da solo.
+# Mai riavvii automatici; needrestart, se c'e', durante gli aggiornamenti
+# automatici elenca soltanto (NEEDRESTART_MODE=l). Cadenza: ogni giorno; sulle
+# Raspberry ogni settimana (i timer di apt erano spenti per le scritture sulla
+# microSD: le liste di apt sono decine di MB, una volta alla settimana bastano
+# per gli aggiornamenti di sicurezza).
+#
+# L'ultima riga e' sempre "ESITO|<stato>|<nota>" (la legge sicurezza-centraline.sh).
+###############################################################################
+set -u
+CMD=${1:-}; MODE=${2:-}
+DATA=/opt/docker_store
+CONF=/etc/apt/apt.conf.d/52arfea-aggiornamenti-sicurezza
+DROPIN=/etc/systemd/system/apt-daily-upgrade.service.d/52-arfea.conf
+STATO=/var/lib/arfea/aggiornamenti-sicurezza.stato
+TIMERS=(apt-daily.timer apt-daily-upgrade.timer)
+
+# Pacchetti esclusi (espressioni regolari, come le usa unattended-upgrades:
+# confronto dall'inizio del nome). Il perche' e' nell'intestazione.
+ESCLUSI=(
+  'linux-' 'armbian-' 'firmware-' 'raspberrypi-' 'raspi-' 'rpi-' 'libraspberrypi'
+  'u-boot' 'flash-kernel' 'initramfs-tools' 'busybox' 'dracut' 'grub' 'shim' 'odroid'
+  'docker' 'containerd' 'runc'
+  'openvpn' 'network-manager' 'netplan' 'wpasupplicant' 'hostapd' 'dnsmasq'
+  'ufw' 'nftables' 'netfilter-persistent' 'iptables-persistent' 'apparmor' 'cloud-init'
+  'openjdk' 'zulu' 'temurin' 'mariadb' 'mysql' 'galera' 'lighttpd' 'php' 'mosquitto'
+)
+
+log() { echo "   $*"; }
+esito() { echo "ESITO|$1|$2"; exit 0; }
+[[ $EUID -eq 0 ]] || esito "errore" "serve root"
+command -v python3 >/dev/null 2>&1 || esito "errore" "manca python3"
+
+. /etc/os-release 2>/dev/null
+OS_ID=${ID:-?}; OS_VER=${VERSION_ID:-}; OS_CODE=${VERSION_CODENAME:-}
+OS_NOME=${PRETTY_NAME:-?}
+raspberry() {
+  [[ ${ARFEA_FINTA_RASPBERRY:-} == 1 ]] && return 0      # solo per le prove in container
+  grep -qi 'raspberry pi' /proc/device-tree/model 2>/dev/null
+}
+con_systemd() { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; }
+
+# "stato|testo": supportato | lts | esm | fuori | sconosciuto
+supporto() {
+  python3 - "$OS_ID" "$OS_VER" "$OS_CODE" <<'PY'
+import sys, datetime
+i, v, c = sys.argv[1], sys.argv[2], sys.argv[3]
+D = datetime.date
+oggi = D.today()
+cod = {'stretch': '9', 'buster': '10', 'bullseye': '11', 'bookworm': '12', 'trixie': '13'}
+if i in ('debian', 'raspbian'):
+    v = v or cod.get(c, '')
+    v = v.split('.')[0]
+# (fine del supporto normale, fine di LTS/ESM)
+tab = {
+    ('ubuntu', '18.04'): (D(2023, 5, 31), D(2028, 4, 30)),
+    ('ubuntu', '20.04'): (D(2025, 5, 31), D(2030, 4, 30)),
+    ('ubuntu', '22.04'): (D(2027, 6, 1), D(2032, 4, 30)),
+    ('ubuntu', '24.04'): (D(2029, 5, 31), D(2034, 4, 30)),
+    ('ubuntu', '26.04'): (D(2031, 5, 31), D(2036, 4, 30)),
+    ('debian', '9'): (D(2020, 7, 6), D(2022, 6, 30)),
+    ('debian', '10'): (D(2022, 9, 10), D(2024, 6, 30)),
+    ('debian', '11'): (D(2024, 8, 14), D(2026, 8, 31)),
+    ('debian', '12'): (D(2026, 6, 10), D(2028, 6, 30)),
+    ('debian', '13'): (D(2028, 8, 9), D(2030, 6, 30)),
+}
+k = ('debian' if i == 'raspbian' else i, v)
+if k not in tab:
+    print('sconosciuto|non so fino a quando e\' supportato')
+    sys.exit()
+fine, lts = tab[k]
+m = lambda d: '{:02d}/{}'.format(d.month, d.year)
+if oggi <= fine:
+    print('supportato|supportato fino al {}'.format(m(fine)))
+elif oggi <= lts and k[0] == 'debian':
+    print('lts|in LTS fino al {}: aggiornamenti di sicurezza solo per una parte dei pacchetti'.format(m(lts)))
+elif oggi <= lts:
+    print('esm|FUORI dal supporto standard dal {}: aggiornamenti di sicurezza solo con Ubuntu Pro (ESM), fino al {}'.format(m(fine), m(lts)))
+else:
+    print('fuori|FUORI SUPPORTO dal {}: nessun aggiornamento di sicurezza'.format(m(lts)))
+PY
+}
+
+uu_versione() { dpkg-query -W -f='${Status} ${Version}\n' unattended-upgrades 2>/dev/null | awk '$3=="installed" {print $4}'; }
+# 0 se la versione di unattended-upgrades capisce le espressioni regolari nelle esclusioni
+uu_recente() { dpkg --compare-versions "${1:-0}" ge 1.0; }
+
+testo_conf() {
+  local per=1 e
+  raspberry && per=7
+  echo "// ARFEA (Redmine #776): aggiornamenti automatici SOLO di sicurezza."
+  echo "// Scritto da sicurezza-host.sh: non modificare a mano, si toglie con"
+  echo "// sicurezza-centraline.sh aggiornamenti --rollback. Il perche' delle"
+  echo "// esclusioni e' nell'intestazione di script/sicurezza-host.sh."
+  echo '#clear Unattended-Upgrade::Allowed-Origins;'
+  echo '#clear Unattended-Upgrade::Origins-Pattern;'
+  echo 'Unattended-Upgrade::Origins-Pattern {'
+  echo '    "origin=Ubuntu,archive=${distro_codename}-security,label=Ubuntu";'
+  echo '    "origin=UbuntuESM,archive=${distro_codename}-infra-security";'
+  echo '    "origin=UbuntuESMApps,archive=${distro_codename}-apps-security";'
+  echo '    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";'
+  echo '    "origin=Debian,codename=${distro_codename},label=Debian-Security";'
+  echo '};'
+  echo 'Unattended-Upgrade::Package-Blacklist {'
+  for e in "${ESCLUSI[@]}"; do echo "    \"$e\";"; done
+  echo '};'
+  echo 'Unattended-Upgrade::Automatic-Reboot "false";'
+  echo 'Unattended-Upgrade::Automatic-Reboot-WithUsers "false";'
+  echo 'Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";'
+  echo 'Unattended-Upgrade::Remove-New-Unused-Dependencies "false";'
+  echo 'Unattended-Upgrade::Remove-Unused-Dependencies "false";'
+  echo 'Unattended-Upgrade::MinimalSteps "true";'
+  echo 'Unattended-Upgrade::SyslogEnable "true";'
+  echo "APT::Periodic::Update-Package-Lists \"$per\";"
+  echo "APT::Periodic::Unattended-Upgrade \"$per\";"
+  echo 'APT::Periodic::Download-Upgradeable-Packages "0";'
+  echo 'APT::Periodic::AutocleanInterval "7";'
+}
+
+# enabled | disabled | masked | static | assente (is-enabled esce con errore anche per "masked")
+timer_stato() { local s; s=$(systemctl is-enabled "$1" 2>/dev/null | head -1); echo "${s:-assente}"; }
+
+# Simulazione: aggiornamenti di sicurezza pronti oggi, divisi in "si installerebbero"
+# ed "esclusi". Usa le liste di apt che ci sono (non le aggiorna: e' un rilievo).
+simula() {
+  local lists eta
+  lists=$(ls -t /var/lib/apt/lists/*Release 2>/dev/null | head -1)
+  if [[ -n $lists ]]; then
+    eta=$(( ( $(date +%s) - $(stat -c %Y "$lists") ) / 86400 ))
+    log "liste di apt aggiornate $eta giorni fa (la simulazione usa quelle)"
+  fi
+  LANG=C apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | python3 -c '
+import re, sys
+esclusi = sys.argv[1:]
+si, no = [], []
+for l in sys.stdin:
+    m = re.match(r"Inst (\S+) (?:\[[^\]]*\] )?\((\S+) (.*)\)", l)
+    if not m or "-security" not in m.group(3).lower():
+        continue
+    nome = m.group(1)
+    (no if any(re.match(e, nome) for e in esclusi) else si).append(nome)
+def elenco(x):
+    return ", ".join(x[:12]) + (" e altri {}".format(len(x) - 12) if len(x) > 12 else "")
+print("   aggiornamenti di sicurezza in attesa: {} si installerebbero, {} esclusi".format(len(si), len(no)))
+if si: print("     si installerebbero: " + elenco(si))
+if no: print("     esclusi: " + elenco(no))
+print("SIMULA|{}|{}".format(len(si), len(no)))
+' "${ESCLUSI[@]}"
+}
+
+# --------------------------------------------------------------------------- aggiornamenti
+aggiornamenti() {
+  local sup sup_stato uuv per atteso
+  sup=$(supporto); sup_stato=${sup%%|*}
+  log "$OS_NOME: ${sup#*|}"
+  if [[ $OS_ID == raspbian ]]; then
+    log "Raspbian non ha un archivio di sicurezza separato: gli aggiornamenti automatici non troverebbero niente"
+  fi
+  uuv=$(uu_versione)
+  per="ogni giorno"; raspberry && per="ogni settimana (Raspberry: meno scritture sulla microSD)"
+
+  case "$MODE" in
+    rollback-rilievo|rollback)
+      local cosa=()
+      [[ -f $CONF ]] && cosa+=("config $CONF")
+      [[ -f $DROPIN ]] && cosa+=("drop-in di apt-daily-upgrade")
+      [[ -f $STATO ]] && cosa+=("stato di prima ($STATO)")
+      [[ ${#cosa[@]} -gt 0 ]] || esito "niente da togliere" "nessuna config di sicurezza-host.sh"
+      [[ $MODE == rollback-rilievo ]] && esito "da togliere" "${cosa[*]}"
+      local prima_uu="" t s
+      if [[ -f $STATO ]]; then
+        prima_uu=$(sed -n 's/^UU_INSTALLATO_DA_ARFEA=//p' "$STATO")
+        if con_systemd; then
+          for t in "${TIMERS[@]}"; do
+            s=$(sed -n "s/^TIMER_${t//[.-]/_}=//p" "$STATO")
+            case "$s" in
+              disabled) systemctl disable --now "$t" >/dev/null 2>&1; log "$t rimesso spento" ;;
+              masked)   systemctl mask --now "$t" >/dev/null 2>&1;    log "$t rimesso mascherato" ;;
+            esac
+          done
+        fi
+      fi
+      rm -f "$CONF" "$DROPIN"
+      con_systemd && systemctl daemon-reload 2>/dev/null
+      if [[ $prima_uu == si ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=300 purge unattended-upgrades >/dev/null 2>&1 \
+          && log "unattended-upgrades tolto (l'aveva installato ARFEA)"
+      fi
+      rm -f "$STATO"
+      esito "tolto" "${cosa[*]}"
+      ;;
+  esac
+
+  # ---- rilievo
+  if [[ -n $uuv ]]; then log "unattended-upgrades $uuv installato"; else log "unattended-upgrades non installato"; fi
+  local attivo
+  attivo=$(apt-config dump 2>/dev/null | sed -n 's/^APT::Periodic::Unattended-Upgrade "\(.*\)";/\1/p' | tail -1)
+  if [[ -f $CONF ]]; then
+    log "config ARFEA presente ($CONF)"
+  elif [[ -n $uuv && ${attivo:-0} != 0 ]]; then
+    log "ATTENZIONE: aggiornamenti automatici attivi con la config di serie, senza esclusioni (possono aggiornare docker.io o il kernel)"
+  fi
+  if con_systemd; then
+    local t; for t in "${TIMERS[@]}"; do log "$t: $(timer_stato "$t")"; done
+  else
+    log "senza systemd: i timer di apt non ci sono, nessun aggiornamento automatico partirebbe"
+  fi
+  local sim; sim=$(simula); grep -v '^SIMULA|' <<<"$sim"
+  local n_si n_no; IFS='|' read -r _ n_si n_no <<<"$(grep '^SIMULA|' <<<"$sim")"
+
+  atteso=$(testo_conf)
+  if [[ $MODE == rilievo ]]; then
+    if [[ $OS_ID == raspbian ]]; then esito "saltato" "Raspbian senza archivio di sicurezza (${sup#*|})"; fi
+    if [[ $sup_stato == fuori ]]; then esito "saltato" "${sup#*|}: niente da attivare, va aggiornato il sistema"; fi
+    if [[ -n $uuv ]] && ! uu_recente "$uuv"; then esito "saltato" "unattended-upgrades $uuv troppo vecchio (${sup#*|})"; fi
+    if [[ -f $CONF && $(cat "$CONF") == "$atteso" && ${attivo:-0} != 0 ]]; then
+      if ! con_systemd || { systemctl is-enabled -q apt-daily.timer && systemctl is-enabled -q apt-daily-upgrade.timer; }; then
+        esito "gia' a posto" "solo sicurezza, $per; in attesa: ${n_si:-?} da installare, ${n_no:-?} esclusi"
+      fi
+    fi
+    log "scriverebbe $CONF ($per, ${#ESCLUSI[@]} esclusioni)"
+    [[ $sup_stato == supportato ]] || log "nota: ${sup#*|}"
+    esito "da attivare" "in attesa: ${n_si:-?} da installare, ${n_no:-?} esclusi; ${sup#*|}"
+  fi
+
+  [[ $MODE == applica ]] || esito "errore" "modo sconosciuto: $MODE"
+
+  # ---- applica
+  [[ $OS_ID == raspbian ]] && esito "saltato" "Raspbian senza archivio di sicurezza (${sup#*|})"
+  # Fuori supporto: l'archivio di sicurezza non riceve piu' niente (bullseye dal
+  # 09/2026 e' stato tolto da deb.debian.org, apt da' 404): c'e' solo da segnalarlo.
+  [[ $sup_stato == fuori ]] && esito "saltato" "${sup#*|}: niente da attivare, va aggiornato il sistema"
+  if [[ -n $uuv ]] && ! uu_recente "$uuv"; then esito "saltato" "unattended-upgrades $uuv troppo vecchio (${sup#*|})"; fi
+  mkdir -p "$(dirname "$STATO")"
+  local stato_nuovo=no
+  if [[ ! -f $STATO ]]; then     # lo stato di prima si scrive una volta sola: serve al rollback
+    stato_nuovo=si
+    {
+      echo "# stato prima di sicurezza-host.sh aggiornamenti applica ($(date +%F_%T))"
+      echo "UU_INSTALLATO_DA_ARFEA=$([[ -n $uuv ]] && echo no || echo si)"
+      if con_systemd; then
+        local t; for t in "${TIMERS[@]}"; do echo "TIMER_${t//[.-]/_}=$(timer_stato "$t")"; done
+      fi
+    } >"$STATO"
+  fi
+  if [[ -z $uuv ]]; then
+    log "installo unattended-upgrades..."
+    if ! { apt-get -qq -o DPkg::Lock::Timeout=300 update >/dev/null 2>&1 \
+           && DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=300 \
+                install --no-install-recommends unattended-upgrades >/dev/null 2>&1; }; then
+      [[ $stato_nuovo == si ]] && rm -f "$STATO"
+      esito "errore" "unattended-upgrades non si installa (rete? apt bloccato?): niente cambiato"
+    fi
+    uuv=$(uu_versione)
+    if ! uu_recente "$uuv"; then
+      DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge unattended-upgrades >/dev/null 2>&1
+      rm -f "$STATO"
+      esito "saltato" "unattended-upgrades $uuv troppo vecchio (${sup#*|})"
+    fi
+  fi
+  local tmp; tmp=$(mktemp "$CONF.XXXXXX")
+  echo "$atteso" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$CONF"
+  if ! apt-config dump >/dev/null 2>&1; then
+    rm -f "$CONF"; esito "errore" "apt non legge la config nuova: tolta"
+  fi
+  if con_systemd; then
+    mkdir -p "$(dirname "$DROPIN")"
+    printf '%s\n' "# ARFEA (Redmine #776): negli aggiornamenti automatici needrestart elenca soltanto," \
+                  "# non riavvia servizi. Si toglie con sicurezza-centraline.sh aggiornamenti --rollback." \
+                  "[Service]" "Environment=NEEDRESTART_MODE=l" >"$DROPIN"
+    systemctl daemon-reload
+    local t
+    for t in "${TIMERS[@]}"; do
+      [[ $(timer_stato "$t") == masked ]] && systemctl unmask "$t" >/dev/null 2>&1
+      systemctl enable --now "$t" >/dev/null 2>&1 || log "ATTENZIONE: $t non si accende"
+    done
+  fi
+  # Verifica: unattended-upgrades legge la config e vede solo le nostre origini.
+  local verifica rc
+  verifica=$(timeout 900 unattended-upgrade --dry-run --debug 2>&1); rc=$?
+  if [[ $rc -ne 0 ]] || ! grep -q 'Allowed origins are' <<<"$verifica"; then
+    log "$(grep -iE 'error|traceback|lock' <<<"$verifica" | head -3)"
+    esito "errore" "unattended-upgrade --dry-run non va (uscita $rc): config scritta, controllare a mano"
+  fi
+  local orig pk
+  orig=$(grep -m1 'Allowed origins are' <<<"$verifica" | sed 's/.*Allowed origins are: //')
+  pk=$(grep -m1 -E 'Packages that will be upgraded|No packages found that can be upgraded' <<<"$verifica" | sed 's/.*INFO //')
+  [[ -n $orig ]] && log "origini ammesse: $orig"
+  [[ -n $pk ]] && log "prova: ${pk:0:200}"
+  esito "fatto" "solo sicurezza, $per, mai riavvii; in attesa: ${n_si:-?} da installare, ${n_no:-?} esclusi"
+}
+
+# --------------------------------------------------------------------------- rilievo (sola lettura)
+rilievo() {
+  local prob=() sup
+  sup=$(supporto)
+  log "$OS_NOME: ${sup#*|}"
+  case ${sup%%|*} in esm|fuori) prob+=("sistema ${sup#*|}") ;; esac
+
+  # Aggiornamenti automatici
+  local uuv attivo
+  uuv=$(uu_versione)
+  attivo=$(apt-config dump 2>/dev/null | sed -n 's/^APT::Periodic::Unattended-Upgrade "\(.*\)";/\1/p' | tail -1)
+  if [[ -f $CONF ]]; then log "aggiornamenti di sicurezza: config ARFEA"
+  elif [[ -n $uuv && ${attivo:-0} != 0 ]]; then
+    log "PROBLEMA: aggiornamenti automatici di serie, senza esclusioni (docker.io, kernel)"
+    prob+=("unattended-upgrades di serie senza esclusioni")
+  else
+    log "aggiornamenti di sicurezza automatici: spenti"
+    prob+=("niente aggiornamenti di sicurezza automatici")
+  fi
+
+  # OpenHAB: utenti con una password banale (uguale al nome, admin, openhab, ...).
+  local f deboli
+  f=$(oh_users_json)
+  if [[ -n $f ]]; then
+    deboli=$(oh_password deboli "$f")
+    if [[ -n $deboli ]]; then
+      log "PROBLEMA: utenti OpenHAB con password banale ($f): $deboli (sicurezza-centraline.sh password-openhab)"
+      prob+=("OpenHAB: password banale per $deboli")
+    else
+      log "OpenHAB: nessun utente con password banale ($f)"
+    fi
+  fi
+
+  # Samba
+  local yml=$DATA/arfea-controller/config/arfea.yml samba_on=no guest=no
+  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samba; then
+    samba_on=si
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' samba 2>/dev/null | grep -qiE 'guest ok *= *yes' && guest=si
+  elif systemctl is-active -q smbd 2>/dev/null; then
+    samba_on=si
+    grep -qiE '^\s*(guest ok|public)\s*=\s*yes' /etc/samba/smb.conf 2>/dev/null && guest=si
+  fi
+  if [[ $samba_on == si && $guest == si ]]; then
+    log "PROBLEMA: Samba acceso con accesso guest: dalla LAN si scrive in openhab/conf"
+    prob+=("Samba acceso con guest")
+  elif [[ $samba_on == si ]]; then
+    log "Samba acceso (senza guest)"
+  fi
+
+  # mosquitto
+  local anon=no prima_pw=no c
+  for c in "$DATA"/mosquitto/config/*.conf; do
+    [[ -f $c ]] || continue
+    grep -qE '^\s*allow_anonymous\s+true' "$c" && ! grep -qE '^\s*password_file\s' "$c" && anon=si
+  done
+  grep -qsE '^\s*password_file\s' /etc/mosquitto/mosquitto.conf /etc/mosquitto/conf.d/*.conf 2>/dev/null && prima_pw=si
+  if [[ $anon == si && $prima_pw == si ]]; then
+    log "PROBLEMA: mosquitto del controller anonimo, ma il mosquitto nativo di prima aveva la password (/etc/mosquitto)"
+    prob+=("mosquitto anonimo, prima con password")
+  elif [[ $anon == si ]]; then
+    log "mosquitto anonimo sulla 1883 (da vedere con #769)"
+  fi
+
+  # docker-socket-proxy del vecchio compose
+  local sp
+  if command -v docker >/dev/null 2>&1; then
+    sp=$(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | grep -i 'socket-proxy' | awk '{print $1}' | tr '\n' ' ')
+    if [[ -n $sp ]]; then
+      log "PROBLEMA: container docker-socket-proxy ancora presenti: $sp"
+      prob+=("docker-socket-proxy presente")
+    fi
+  fi
+
+  # Chiavi private dentro openhab/conf (Redmine #763): su un impianto c'era una
+  # copia della config OpenVPN con la chiave, letta da OpenHAB e fino al 1.9.4
+  # condivisa da Samba. Solo i nomi dei file, mai il contenuto.
+  local conf=$DATA/openhab/conf kf
+  if [[ -d $conf ]]; then
+    kf=$(grep -rlE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|^<key>' "$conf" \
+           --exclude-dir=log --exclude-dir=logs --exclude='*.log' --exclude='*.log.*' 2>/dev/null \
+         | sed "s|^$conf/||" | head -10 | tr '\n' ' ')
+    if [[ -n $kf ]]; then
+      log "PROBLEMA: chiavi private dentro openhab/conf: ${kf% }"
+      prob+=("chiavi private in openhab/conf")
+    fi
+  fi
+
+  # Servizi openvpn@<nome> abilitati senza il loro file di config: ripartono
+  # all'infinito e riempiono il journal (su un impianto 253316 riavvii, #763).
+  if con_systemd; then
+    local u nome rotti=()
+    for u in $( { systemctl list-units --all --no-legend --plain 'openvpn@*' 2>/dev/null | awk '{print $1}'
+                  ls -1 /etc/systemd/system/*.wants/openvpn@*.service 2>/dev/null | xargs -r -n1 basename; } | sort -u ); do
+      nome=${u#openvpn@}; nome=${nome%.service}
+      [[ -n $nome ]] || continue
+      [[ -f /etc/openvpn/$nome.conf || -f /etc/openvpn/client/$nome.conf ]] || rotti+=("$u")
+    done
+    if [[ ${#rotti[@]} -gt 0 ]]; then
+      log "PROBLEMA: servizi VPN senza config, ripartono di continuo: ${rotti[*]} (systemctl disable --now <nome>)"
+      prob+=("servizi openvpn senza config")
+    fi
+  fi
+
+  # SSH (solo informazione: lo sistema ssh-solo-chiave.sh)
+  if command -v sshd >/dev/null 2>&1 && sshd -T 2>/dev/null | grep -qx 'passwordauthentication yes'; then
+    log "SSH accetta la password (ssh-solo-chiave.sh, Redmine #770)"
+  fi
+
+  if [[ ${#prob[@]} -eq 0 ]]; then esito "a posto" "nessun problema trovato"; fi
+  local j; j=$(printf '%s; ' "${prob[@]}"); esito "${#prob[@]} da vedere" "${j%; }"
+}
+
+# --------------------------------------------------------------------------- password di OpenHAB
+# users.json di OpenHAB (docker o nativo 3.x e oltre; OpenHAB 2 non ha utenti).
+oh_users_json() {
+  local f
+  for f in "$DATA/openhab/userdata/jsondb/users.json" /var/lib/openhab/jsondb/users.json; do
+    [[ -f $f ]] && { echo "$f"; return 0; }
+  done
+  return 0
+}
+# oh_password deboli <users.json>: nomi degli utenti con password banale.
+# oh_password vale <users.json> <utente>: 0 se la password in $OH_PW e' la sua.
+# L'hash si calcola come OpenHAB (UserRegistryImpl: PBKDF2WithHmacSHA512, 65536
+# giri, 512 bit; il sale e' la stringa base64 usata come byte, non decodificata).
+# La password passa dall'ambiente, non dagli argomenti (che si vedono con ps).
+oh_password() {
+  python3 - "$@" <<'PY'
+import base64, hashlib, json, os, sys
+modo, f = sys.argv[1], sys.argv[2]
+d = json.load(open(f))
+def h(pw, s):
+    return base64.b64encode(hashlib.pbkdf2_hmac('sha512', pw.encode(), s.encode(), 65536, 64)).decode()
+utenti = {}
+for k, v in d.items():
+    u = v.get('value', {}) if isinstance(v, dict) else {}
+    if u.get('passwordHash') and u.get('passwordSalt'):
+        utenti[u.get('name', k)] = (u['passwordHash'], u['passwordSalt'])
+if modo == 'deboli':
+    out = [n for n, (ph, s) in utenti.items()
+           if any(h(c, s) == ph for c in dict.fromkeys([n, 'admin', 'openhab', 'habopen', 'password']))]
+    print(' '.join(out))
+elif modo == 'vale':
+    ph, s = utenti.get(sys.argv[3], (None, None))
+    sys.exit(0 if ph and h(os.environ.get('OH_PW', ''), s) == ph else 1)
+PY
+}
+# Console Karaf di OpenHAB in docker, con la password di serie (habopen; l'utente
+# lo prende il client da users.properties). I comandi passano da stdin; Karaf esce
+# sempre con 0: l'esito si controlla su users.json. Se la console ha un'altra
+# password non entra, e non si cambia niente.
+karaf() {
+  timeout 60 docker exec -i openhab /openhab/runtime/bin/client -p habopen 2>&1
+}
+cred_salva() {  # cred_salva <utente> <password>: in .credentials del controller (0600)
+  local f=$DATA/arfea-controller/.credentials k
+  if [[ $1 == admin ]]; then k=OPENHAB_ADMIN; else k="OPENHAB_$(echo "$1" | tr -c 'A-Za-z0-9\n' '_' | tr 'a-z' 'A-Z')"; fi
+  (
+    umask 077
+    { grep -vE "^${k}_(USER|PASS|STATE)=" "$f" 2>/dev/null || true
+      echo "${k}_USER=$1"
+      echo "${k}_PASS=$2"
+      echo "${k}_STATE=cambiata il $(date +%F) da sicurezza-centraline.sh (era banale, Redmine #799)"
+    } >"$f.nuovo" && mv -f "$f.nuovo" "$f"
+  ) && chmod 600 "$f"
+}
+
+# Utenti OpenHAB con password banale (Redmine #799; li trova il rilievo, #779): con
+# l'admin si scrivono regole, cioe' si esegue codice sulla centralina. Password
+# nuova casuale dalla console Karaf (openhab:users changePassword), con OpenHAB
+# acceso: niente riavvio. Poi si chiudono le sessioni di quell'utente
+# (clearSessions): chi era entrato con la password vecchia deve rientrare. I token
+# API restano: li usano HABApp, il controller e gli script. La password nuova va
+# in .credentials del controller (0600), come per install.sh e la migrazione, e
+# su stdout in una riga PASSWORD|utente|password: sicurezza-centraline.sh non la
+# mostra e la salva sul PC.
+password_openhab() {
+  local f deboli u pw out cosa=() errori=()
+  f=$(oh_users_json)
+  [[ -n $f ]] || esito "saltato" "nessun users.json di OpenHAB (OpenHAB 2 o assente)"
+  deboli=$(oh_password deboli "$f")
+  [[ -n $deboli ]] || esito "a posto" "nessun utente OpenHAB con password banale"
+  log "utenti con password banale: $deboli"
+  if [[ $f != "$DATA"/* ]] || ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx openhab; then
+    esito "da fare a mano" "OpenHAB non e' il container del controller: password banale per $deboli, cambiarla dalla UI"
+  fi
+  out=$(echo 'openhab:users list' | karaf)
+  if ! grep -qE 'admin|user' <<<"$out" || grep -qiE 'command not found|authentication|failed|refused' <<<"$out"; then
+    log "risposta della console: $(grep . <<<"$out" | tail -2 | tr '\n' ' ' | cut -c1-160)"
+    esito "errore" "la console Karaf di OpenHAB non risponde: niente cambiato"
+  fi
+  if [[ $MODE != applica ]]; then
+    log "console Karaf: risponde"
+    esito "da cambiare" "password banale per $deboli (--apply: password nuova, sessioni chiuse, OpenHAB acceso)"
+  fi
+  for u in $deboli; do
+    if [[ ! $u =~ ^[A-Za-z0-9._@-]+$ ]]; then errori+=("$u: nome con caratteri strani, da fare a mano"); continue; fi
+    pw=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | tr -d '0OIl1' | head -c 20)
+    [[ ${#pw} -eq 20 ]] || { errori+=("$u: password casuale non generata"); continue; }
+    out=$(printf 'openhab:users changePassword %s %s\n' "$u" "$pw" | karaf)
+    local ok=no n
+    for n in 1 2 3 4 5 6 7 8 9 10; do       # JsonDB scrive il file con un piccolo ritardo
+      sleep 1
+      OH_PW=$pw oh_password vale "$f" "$u" && { ok=si; break; }
+    done
+    if [[ $ok != si ]]; then
+      log "risposta della console: $(grep . <<<"$out" | tail -2 | tr '\n' ' ' | cut -c1-160)"
+      if oh_password deboli "$f" | tr ' ' '\n' | grep -qx -- "$u"; then
+        errori+=("$u: password non cambiata (Karaf)")
+      else  # cambiata, ma non torna: meglio non perderla
+        echo "PASSWORD|$u|$pw"
+        errori+=("$u: users.json cambiato ma la password nuova non torna: controllare")
+      fi
+      continue
+    fi
+    echo "PASSWORD|$u|$pw"
+    cred_salva "$u" "$pw" || errori+=("$u: cambiata ma non salvata in .credentials (c'e' la copia sul PC)")
+    printf 'openhab:users clearSessions %s\n' "$u" | karaf >/dev/null
+    command -v logger >/dev/null 2>&1 && logger -t arfea-sicurezza "password OpenHAB di '$u' cambiata (era banale, Redmine #799)"
+    log "$u: password cambiata, sessioni chiuse, salvata in $DATA/arfea-controller/.credentials"
+    cosa+=("$u")
+  done
+  if [[ ${#errori[@]} -gt 0 ]]; then
+    local j; j=$(printf '%s; ' "${errori[@]}"); esito "errore" "${cosa[*]:+cambiata per ${cosa[*]}; }${j%; }"
+  fi
+  esito "cambiata" "password nuova per ${cosa[*]} (in .credentials e sul PC)"
+}
+
+# --------------------------------------------------------------------------- cestini
+# Cartelle .deleted nei dati (Redmine #797): vecchi cestini. Niente le usa, ma
+# OpenHAB legge quello che sta sotto conf/ e il backup se le porta dietro; su un
+# impianto in openhab/conf/.deleted/scripts c'era una config OpenVPN con la chiave
+# privata. "rilievo" le elenca (coi file piu' recenti), "cancella" le toglie.
+CESTINO_RADICI=("$DATA" /etc/openhab /etc/openhab2 /var/lib/openhab /var/lib/openhab2 /srv)
+dim() { if (( $1 < 1024 )); then echo "$1 kB"; else echo "$(( ($1 + 512) / 1024 )) MB"; fi; }
+cestini() {
+  local radici=() r d trovate=() visti="" id n kb tot=0 k
+  for r in "${CESTINO_RADICI[@]}"; do [[ -d $r && ! -L $r ]] && radici+=("$r"); done
+  [[ ${#radici[@]} -gt 0 ]] || esito "niente" "nessuna cartella di dati"
+  while IFS= read -r d; do
+    id=$(stat -c '%d:%i' "$d" 2>/dev/null) || continue
+    [[ " $visti " == *" $id "* ]] && continue      # la stessa cartella da due strade (bind mount)
+    visti+=" $id"; trovate+=("$d")
+  done < <(timeout 300 find "${radici[@]}" -xdev -type d -name .deleted -prune -print 2>/dev/null | sort)
+  [[ ${#trovate[@]} -gt 0 ]] || esito "niente" "nessuna cartella .deleted"
+  for d in "${trovate[@]}"; do
+    n=$(find "$d" -type f 2>/dev/null | wc -l)
+    kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}; tot=$((tot + kb))
+    k=""
+    grep -rqE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|^<key>' "$d" 2>/dev/null && k=", con chiavi private"
+    log "$d: $n file, $(dim "$kb")$k"
+    find "$d" -type f -printf '%TY-%Tm-%Td  %P\n' 2>/dev/null | sort -r | head -5 | sed 's/^/        /'
+    (( n > 5 )) && log "     ... e altri $((n - 5)) file"
+  done
+  local mb; mb=$(dim "$tot")
+  [[ $MODE == cancella ]] || esito "da togliere" "${#trovate[@]} cartelle .deleted, $mb"
+  local fatte=0 errori=0
+  for d in "${trovate[@]}"; do
+    [[ -d $d && ! -L $d && ${d##*/} == .deleted ]] || continue
+    if rm -rf --one-file-system -- "$d"; then
+      fatte=$((fatte + 1)); log "tolta $d"
+      command -v logger >/dev/null 2>&1 && logger -t arfea-sicurezza "tolta la cartella $d (Redmine #797)"
+    else
+      errori=$((errori + 1)); log "ERRORE: $d non si toglie"
+    fi
+  done
+  (( errori == 0 )) || esito "errore" "$fatte tolte, $errori non tolte"
+  esito "tolte" "$fatte cartelle .deleted, $mb"
+}
+
+# --------------------------------------------------------------------------- servizi vecchi
+# Samba e ser2net (Redmine #807, decisione del 19/11/2026: via da tutte le
+# centraline). Samba condivide in scrittura la cartella conf di OpenHAB (su una
+# centralina anche guest): chi e' in LAN scrive regole, cioe' esegue codice, e
+# con OpenHAB 2 l'utente openhab ha sudo su tutto. ser2net mette la porta seriale
+# (Z-Wave, Modbus, XBee) in rete sulla 1470, senza password.
+# rilievo: cosa c'e', acceso o no, chi lo usa adesso. togli: config salvate in
+# /var/backups/arfea-servizi-<data>/, servizi spenti e disabilitati, pacchetto
+# tolto con purge (senza rete: dpkg); se apt non va, i servizi restano mascherati.
+# Un servizio con un client collegato adesso non si toglie (si segnala), a meno
+# di "forza". Il Samba del controller non si tocca: lo toglie la release
+# 2026.11.02. Un container samba del vecchio compose si ferma e si cancella, ma
+# resta nel docker-compose.yml: va tolto anche da li'.
+pkg_ok() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+# 0 se l'unita' esiste e puo' partire (una mascherata, rimasta dopo il purge, no)
+unita_viva() { systemctl list-unit-files "$1.service" --no-legend 2>/dev/null | grep -q "^$1.service" && [[ $(systemctl is-enabled "$1" 2>/dev/null) != masked ]]; }
+ser2net_porte() {
+  { grep -hoE '^[[:space:]]*[0-9]+:' /etc/ser2net.conf 2>/dev/null | tr -dc '0-9\n'
+    grep -hoE 'accepter:[^#]*,[[:space:]]*[0-9]+' /etc/ser2net.yaml 2>/dev/null | grep -oE '[0-9]+$'; } | sort -un
+}
+clienti_tcp() {  # clienti_tcp <porta...>: IP remoti collegati adesso
+  local p f=""
+  for p in "$@"; do f+="${f:+ or }sport = :$p"; done
+  [[ -n $f ]] || return 0
+  ss -Htn state established "( $f )" 2>/dev/null | awk '{print $4}' | sed 's/:[0-9]*$//; s/^\[//; s/\]$//; s/^::ffff://' | sort -u | tr '\n' ' '
+}
+servizi_vecchi() {
+  local forza=${3:-} trovati=() fatti=() saltati=() errori=() cl porte c bk
+  local yml=$DATA/arfea-controller/config/arfea.yml controller=no
+  [[ -f $yml ]] && controller=si
+
+  # --- Samba nativo
+  local smb=no
+  if pkg_ok samba || unita_viva smbd; then
+    smb=si
+    cl=$(clienti_tcp 445 139)
+    log "Samba nativo: $(pkg_ok samba && echo installato || echo 'non installato (servizio rimasto)'), smbd $(systemctl is-active smbd 2>/dev/null), condivisioni: $(grep -E '^\s*\[' /etc/samba/smb.conf 2>/dev/null | grep -viE 'global|printers|print\$' | tr -d ' \n'), collegati adesso: ${cl:-nessuno}"
+    trovati+=("samba")
+  fi
+  # --- Samba in docker (vecchio compose, non quello del controller)
+  local smbc=""
+  if command -v docker >/dev/null 2>&1; then
+    smbc=$(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | awk 'tolower($0) ~ /samba/ {print $1}' | tr '\n' ' ')
+    if [[ -n $smbc && $controller == si ]]; then
+      log "Samba del controller ($smbc): lo toglie la release 2026.11.02, qui non lo tocco"; smbc=""
+    elif [[ -n $smbc ]]; then
+      log "Samba in docker (vecchio compose): $smbc"
+      trovati+=("samba in docker")
+    fi
+  fi
+  # --- ser2net
+  local s2n=no
+  if pkg_ok ser2net || unita_viva ser2net; then
+    s2n=si
+    mapfile -t porte < <(ser2net_porte)
+    cl=$(clienti_tcp "${porte[@]}")
+    log "ser2net: $(systemctl is-active ser2net 2>/dev/null), porte: ${porte[*]:-?} ($(grep -hvE '^\s*(#|$)' /etc/ser2net.conf 2>/dev/null | grep -oE '/dev/[^:[:space:]]+' | sort -u | tr '\n' ' ')), collegati adesso: ${cl:-nessuno}"
+    trovati+=("ser2net")
+  fi
+  [[ ${#trovati[@]} -gt 0 ]] || esito "a posto" "niente Samba ne' ser2net"
+  [[ $MODE == togli ]] || esito "da togliere" "${trovati[*]}"
+
+  bk=/var/backups/arfea-servizi-$(date +%F)
+  mkdir -p "$bk" && chmod 700 "$bk"
+  # Samba nativo
+  if [[ $smb == si ]]; then
+    cl=$(clienti_tcp 445 139)
+    if [[ -n $cl && $forza != forza ]]; then
+      saltati+=("samba (collegati adesso: ${cl% })")
+    else
+      [[ -d /etc/samba ]] && cp -a /etc/samba "$bk/" 2>/dev/null
+      # una per una: con un'unita' che non c'e', "disable --now a b c" non ferma
+      # nemmeno le altre (su una centralina smbd e' rimasto acceso e apt non lo toglieva)
+      for c in smbd nmbd samba-ad-dc; do systemctl disable --now "$c" >/dev/null 2>&1; done
+      if pkg_ok samba && ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=120 purge samba >/dev/null 2>&1; then
+        systemctl mask smbd nmbd samba-ad-dc >/dev/null 2>&1
+        errori+=("samba: apt non lo toglie, servizi spenti e mascherati")
+      else
+        fatti+=("samba")
+      fi
+    fi
+  fi
+  # Samba in docker
+  if [[ -n $smbc ]]; then
+    for c in $smbc; do
+      docker update --restart=no "$c" >/dev/null 2>&1
+      local wd
+      wd=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c" 2>/dev/null)
+      if docker stop "$c" >/dev/null 2>&1 && docker rm "$c" >/dev/null 2>&1; then
+        fatti+=("container $c"); log "container $c fermato e cancellato: toglilo anche dal docker-compose.yml${wd:+ in $wd} (se no un up, o Portainer, lo ricrea)"
+      else
+        errori+=("container $c non si toglie")
+      fi
+    done
+  fi
+  # ser2net
+  if [[ $s2n == si ]]; then
+    mapfile -t porte < <(ser2net_porte)
+    cl=$(clienti_tcp "${porte[@]}")
+    if [[ -n $cl && $forza != forza ]]; then
+      saltati+=("ser2net (collegati adesso: ${cl% })")
+    else
+      cp -a /etc/ser2net.conf /etc/ser2net.yaml "$bk/" 2>/dev/null
+      systemctl disable --now ser2net >/dev/null 2>&1
+      if pkg_ok ser2net && ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=120 purge ser2net >/dev/null 2>&1; then
+        systemctl mask ser2net >/dev/null 2>&1
+        errori+=("ser2net: apt non lo toglie, servizio spento e mascherato")
+      else
+        fatti+=("ser2net")
+      fi
+    fi
+  fi
+  # Controllo: niente piu' in ascolto su 139, 445 e sulle porte di ser2net
+  local ancora
+  ancora=$(ss -Hltn 2>/dev/null | awk '{print $4}' | grep -E ':(139|445|1470)$' | tr '\n' ' ')
+  [[ -n $ancora ]] && errori+=("ancora in ascolto: $ancora")
+  command -v logger >/dev/null 2>&1 && [[ ${#fatti[@]} -gt 0 ]] && logger -t arfea-sicurezza "tolti ${fatti[*]} (Redmine #807)"
+  log "config salvate in $bk"
+  local nota="${fatti[*]:+tolti: ${fatti[*]}}"
+  [[ ${#saltati[@]} -gt 0 ]] && nota+="${nota:+; }NON tolti perche' in uso: ${saltati[*]} (forza per toglierli lo stesso)"
+  if [[ ${#errori[@]} -gt 0 ]]; then local j; j=$(printf '%s; ' "${errori[@]}"); esito "errore" "${nota:+$nota; }${j%; }"; fi
+  [[ ${#saltati[@]} -gt 0 ]] && esito "in parte" "$nota"
+  esito "tolti" "$nota"
+}
+
+case "$CMD" in
+  aggiornamenti) aggiornamenti ;;
+  rilievo) rilievo ;;
+  cestini) cestini ;;
+  password-openhab) password_openhab ;;
+  servizi-vecchi) servizi_vecchi "$@" ;;
+  *) echo "uso: $0 aggiornamenti rilievo|applica|rollback-rilievo|rollback | rilievo | cestini rilievo|cancella | password-openhab rilievo|applica | servizi-vecchi rilievo|togli [forza]"; esito "errore" "comando sconosciuto" ;;
+esac

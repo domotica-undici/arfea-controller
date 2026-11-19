@@ -42,6 +42,10 @@ class ServiceDefinition(BaseModel):
     healthcheck: Optional[HealthcheckConfig] = None
     log_max_size: str = "10m"
     env_file: Optional[str] = None
+    # Porte del servizio raggiungibili dalla LAN (Redmine #769). true = aperte
+    # in LAN, false = solo VPN, host e container. Assente: mosquitto
+    # aperti (com'erano), gli altri solo VPN. Vedi lan_guard.py.
+    lan_access: Optional[bool] = None
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -86,7 +90,14 @@ class ControllerSettings(BaseModel):
     port: int = 8888
     data_path: str = "/opt/docker_store"
     log_level: str = "info"
+    # Chiave completa (tecnici, Web UI, script sull'host, arfea-manager). Dal
+    # 1.9.0 la chiede OGNI connessione, anche localhost, reti docker e VPN
+    # (Redmine #765). Vuota o col segnaposto: la genera il controller all'avvio.
     api_key: str = ""
+    # Chiave limitata delle regole JS di OpenHAB: vale solo per le azioni del
+    # widget (main.py, _OPENHAB_ROUTES). Il controller la genera e la scrive anche
+    # nel file che legge OpenHAB (Redmine #766).
+    openhab_api_key: str = ""
     update_url: str = DEFAULT_UPDATE_URL
     # URL del manifest delle versioni certificate (releases.json). Separato da
     # update_url, che riguarda solo l'OTA del codice del controller.
@@ -201,6 +212,17 @@ class ServiceDevicesUpdate(BaseModel):
     ``/dev/serial/by-id/usb-XYZ:/dev/ttyUSB0``.
     """
     devices: list[str] = Field(default_factory=list)
+
+
+class ServiceLanAccessUpdate(BaseModel):
+    """Eccezione per servizio (Redmine #769): true = aperto in LAN, false = solo
+    VPN, null = il default (mosquitto aperto, gli altri solo VPN)."""
+    lan_access: Optional[bool] = None
+
+
+class ServiceLanOpen(BaseModel):
+    """Apertura temporanea in LAN, in minuti (massimo 8 ore)."""
+    minutes: int = Field(default=120, ge=1, le=480)
 
 
 class SerialDevice(BaseModel):
@@ -455,6 +477,9 @@ class ReleaseCheckResult(BaseModel):
     latest_release: str = ""
     path: list[str] = Field(default_factory=list)   # release da attraversare in ordine
     services: list[ServiceUpdateInfo] = Field(default_factory=list)  # diff per-servizio verso latest
+    # release del percorso con migrazioni (pre/post o remove_volumes): una
+    # release puo' avere solo quelle, senza software nuovo (Redmine #773)
+    migrations: list[str] = Field(default_factory=list)
     notes: str = ""
     error: str = ""
 

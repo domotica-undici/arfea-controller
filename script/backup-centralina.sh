@@ -61,6 +61,15 @@ trap '' HUP PIPE
 exec 3>&1 1>&2
 export LC_ALL=C
 log() { echo "$*"; }
+# Header con la chiave del controller per curl -K (fuori dalla riga di comando,
+# che si vede con ps). Dal 1.9.0 il controller la vuole anche da 127.0.0.1
+# (Redmine #765); uno piu' vecchio ignora l'header.
+ctrl_auth() {
+  local k
+  k=$(sed -n 's/^[[:space:]]*api_key:[[:space:]]*//p' "${YML:-/opt/docker_store/arfea-controller/config/arfea.yml}" 2>/dev/null \
+      | head -n1 | sed -e 's/[[:space:]]#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//') || k=""
+  printf 'header = "X-API-Key: %s"\n' "$k"
+}
 
 main() {
 DATA=/opt/docker_store
@@ -84,14 +93,14 @@ log "struttura: $layout$([[ -n $oh ]] && echo ", OpenHAB nativo attivo ($oh $(dp
 # ---- col controller: il suo archivio
 if [[ $layout == controller ]]; then
   status() {
-    curl -s -m 10 http://127.0.0.1:8888/api/backup/status | python3 -c \
+    curl -K <(ctrl_auth) -s -m 10 http://127.0.0.1:8888/api/backup/status | python3 -c \
       'import json,sys; d=json.load(sys.stdin); print(d.get("state",""), d.get("started_at") or "-", d.get("archive") or "-", d.get("message","").replace("\n"," "), sep="\t")'
   }
   if $FERMA; then
     IFS=$'\t' read -r st t0 _ _ < <(status)
     case "$st" in idle|completed|failed) ;; *) log "ERRORE: il controller ha gia' un backup in corso ($st)"; return 2 ;; esac
     log "backup del controller (i container si fermano mentre crea l'archivio)..."
-    curl -s -m 20 -X POST http://127.0.0.1:8888/api/backup/run >/dev/null || { log "ERRORE: il controller non accetta il backup"; return 2; }
+    curl -K <(ctrl_auth) -s -m 20 -X POST http://127.0.0.1:8888/api/backup/run >/dev/null || { log "ERRORE: il controller non accetta il backup"; return 2; }
     last=""; arch=""
     for _ in $(seq 1 720); do
       sleep 5
