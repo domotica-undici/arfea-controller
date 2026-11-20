@@ -71,8 +71,24 @@ read -r -a ALTRE_RADICI <<<"${ARFEA_ALTRE_RADICI:-/opt /srv /usr/local /home /ro
 PROVA=${ARFEA_OH2_PROVA_DOCKER:-}
 
 log() { echo "   $*"; }
+# Spegne e disabilita. Mai "systemctl disable --now": su Debian 9 (systemd 232),
+# con lo script in /etc/init.d (nginx, samba), disabilita ma NON ferma, ed esce
+# con 0 (Redmine #825: il nginx di openHABian su un impianto e' rimasto acceso).
+spegni() { systemctl stop "$@" >/dev/null 2>&1; systemctl disable "$@" >/dev/null 2>&1; }
 esito() { echo "ESITO|$1|$2"; exit 0; }
 [[ $EUID -eq 0 ]] || esito "errore" "serve root"
+# Se la connessione SSH cade (VPN, Ctrl+C sul PC) lo script NON deve morire alla
+# prima riga che scrive: su un impianto e' morto subito dopo il ritorno indietro,
+# senza fare il firewall (Redmine #830), e a meta' puo' lasciare OpenHAB su
+# 127.0.0.1 senza filtro acceso. Quando cambia qualcosa l'uscita passa da tee -p,
+# che scrive anche in /var/log/arfea-sicurezza-oh2.log e, se il PC non ascolta
+# piu', continua sul file: lo script non riceve SIGPIPE e va fino in fondo.
+trap '' HUP
+case $MODE in
+  applica|togli|conferma)
+    echo "=== $(date '+%F %T') $CMD $MODE" >>/var/log/arfea-sicurezza-oh2.log
+    exec > >(tee -p -a /var/log/arfea-sicurezza-oh2.log) 2>&1 ;;
+esac
 command -v python3 >/dev/null 2>&1 || esito "errore" "manca python3"
 
 # Porta HTTP di un OpenHAB nativo (/etc/default/openhab2 o /etc/default/openhab)
@@ -105,6 +121,19 @@ oh_aspetta() {  # oh_aspetta <porta> <secondi>
   while (( $(date +%s) < fine )); do
     c=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$p/rest/" 2>/dev/null)
     [[ $c == 200 ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+# OpenHAB 2 pronto davvero: /rest/ risponde dopo una trentina di secondi, sitemap
+# e thing anche minuti dopo (su un impianto la prova del filtro, fatta appena
+# /rest/ rispondeva, e' fallita e ha rimesso tutto com'era). Diretto, su 127.0.0.1.
+oh_pronto() {  # oh_pronto <porta> <secondi>
+  local p=$1 fine=$(( $(date +%s) + $2 )) a b
+  while (( $(date +%s) < fine )); do
+    a=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$p/rest/sitemaps" 2>/dev/null)
+    b=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$p/rest/things" 2>/dev/null)
+    [[ $a == 200 && $b == 200 ]] && return 0
     sleep 10
   done
   return 1
@@ -278,6 +307,10 @@ log4j() {
 # nginx e firewall solo su un OpenHAB 2 nativo ACCESO e senza controller: dove ci
 # sono openhab2 e openhab insieme, quello vecchio spento non va riacceso; dove
 # c'e' il controller, il firewall e' il suo (lan_guard).
+# Indirizzo locale nell'uscita di ss, coi due formati: [::1]:8080 e
+# [::ffff:127.0.0.1]:8080 (iproute2 nuovo), ::1:8080 e ::ffff:127.0.0.1:8080
+# (Debian 9: su un impianto il filtro e' tornato indietro per questo, #830)
+LOCALE='^(127\.|\[?::1\]?:|\[?::ffff:127\.)'
 oh2_acceso() { systemctl is-active -q openhab2 2>/dev/null; }
 con_controller() { [[ -f /opt/docker_store/arfea-controller/config/arfea.yml ]]; }
 
@@ -509,9 +542,10 @@ px_prova() {  # dopo il riavvio: OpenHAB solo su 127.0.0.1, rinvio al suo posto,
   log "prova del filtro: LAN /rest/sitemaps $a (200), LAN /rest/things $b (403), VPN /rest/things $c (200)"
   [[ $a == 200 && $b == 403 && $c == 200 ]] || return 1
   ss -Hltnp 2>/dev/null | grep -E "[:.]$PX_PORTA " | grep -q nginx || { log "sulla $PX_PORTA non c'e' nginx"; return 1; }
-  if ss -Hltnp 2>/dev/null | grep java | awk '{print $4}' | grep -E ':(8080|8443)$' | grep -vqE '^(127\.0\.0\.1|\[::ffff:127\.0\.0\.1\]):'; then
-    log "OpenHAB ascolta ancora fuori da 127.0.0.1"; return 1
-  fi
+  # Il ss di Debian 9 scrive ::ffff:127.0.0.1:8080, quelli nuovi [::ffff:127.0.0.1]:8080
+  f=$(ss -Hltnp 2>/dev/null | grep java | awk '{print $4}' | grep -E ':(8080|8443)$' | grep -vE "$LOCALE" | tr '\n' ' ')
+  if [[ -n $f ]]; then log "OpenHAB ascolta ancora fuori da 127.0.0.1: $f"; return 1; fi
+  if systemctl is-active -q nginx; then log "il nginx di sistema e' ancora acceso"; return 1; fi
   iptables -w -t nat -C PREROUTING -j ARFEA-OH2-PRE 2>/dev/null && iptables -w -C INPUT -j ARFEA-OH2-IN 2>/dev/null \
     || { log "manca il rinvio della 8080"; return 1; }
   f=$(px_prova_fuori)
@@ -557,7 +591,15 @@ ng_togli() {
     printf 'attivo=%s\nabilitato=%s\n' "$(systemctl is-active nginx 2>/dev/null)" "$(systemctl is-enabled nginx 2>/dev/null)" >"$NG_BK/stato"
     ( umask 077; tar czf "$PX_BK/etc-nginx-$(date +%F).tar.gz" -C / etc/nginx 2>/dev/null )
   fi
-  systemctl disable --now nginx >/dev/null 2>&1
+  systemctl stop nginx >/dev/null 2>&1
+  if systemctl is-active -q nginx; then
+    echo "MOTIVO|il nginx di sistema non si ferma"; return 1
+  fi
+  systemctl disable nginx >/dev/null 2>&1
+  # disabilitato male (systemd-sysv-install che sbaglia): mascherato, se no riparte all'avvio
+  if systemctl is-enabled -q nginx 2>/dev/null; then
+    systemctl mask nginx >/dev/null 2>&1 && echo "mascherato=si" >>"$NG_BK/stato"
+  fi
   while read -r s; do
     [[ -n $s ]] || continue
     mkdir -p "$NG_BK/$(dirname "$s")"
@@ -571,6 +613,7 @@ ng_rimetti() {  # dopo un filtro che non va
   while read -r s; do
     [[ -n $s && -e $NG_BK/$s || -L $NG_BK/$s ]] && mv -f "$NG_BK/$s" "/etc/nginx/$s"
   done <"$NG_BK/siti" 2>/dev/null
+  grep -qx 'mascherato=si' "$NG_BK/stato" && systemctl unmask nginx >/dev/null 2>&1
   grep -qx 'abilitato=enabled' "$NG_BK/stato" && systemctl enable nginx >/dev/null 2>&1
   grep -qx 'attivo=active' "$NG_BK/stato" && systemctl start nginx >/dev/null 2>&1
   rm -f "$NG_BK/stato" "$NG_BK/siti"
@@ -578,7 +621,7 @@ ng_rimetti() {  # dopo un filtro che non va
 }
 px_indietro() {
   log "rimetto com'era: OpenHAB sulla 8080 per tutti, filtro spento"
-  systemctl disable --now arfea-openhab-proxy-rinvio.timer arfea-openhab-proxy >/dev/null 2>&1
+  spegni arfea-openhab-proxy-rinvio.timer arfea-openhab-proxy
   [[ -x $PX_RINVIO ]] && "$PX_RINVIO" togli
   [[ -f $PX_BK/openhab2.default ]] && cp -a "$PX_BK/openhab2.default" "$DEF2"
   systemctl restart openhab2
@@ -599,7 +642,7 @@ px_prepara() {
       fi
     fi
     nuovo=si
-    systemctl disable --now nginx >/dev/null 2>&1    # il sito di serie sulla 80 non serve
+    spegni nginx    # il sito di serie sulla 80 non serve
     rm -f /etc/nginx/sites-enabled/default
   fi
   mkdir -p "$PX_DIR" "$PX_BK" /var/lib/arfea-openhab-proxy
@@ -620,7 +663,9 @@ px_prepara() {
     echo "MOTIVO|iptables non accetta il rinvio della 8080 (manca il nat nel kernel?)"; return 1
   fi
   px_unit_testo >"$PX_UNIT"; px_timer_scrivi; systemctl daemon-reload
-  [[ -x /usr/sbin/nginx ]] && { ng_acceso || [[ -n $(ng_siti) ]]; } && ng_togli
+  if [[ -x /usr/sbin/nginx ]] && { ng_acceso || [[ -n $(ng_siti) ]]; }; then
+    ng_togli || return 1
+  fi
   px_fatto && return 2
   [[ -f $PX_BK/openhab2.default ]] || cp -a "$DEF2" "$PX_BK/openhab2.default"
   def_scrivi OPENHAB_HTTP_ADDRESS 127.0.0.1
@@ -634,9 +679,15 @@ px_accendi() {
   systemctl enable arfea-openhab-proxy arfea-openhab-proxy-rinvio.timer >/dev/null 2>&1
   for i in 1 2 3 4 5 6; do systemctl restart arfea-openhab-proxy >/dev/null 2>&1 && break; sleep 10; done
   systemctl start arfea-openhab-proxy-rinvio.timer >/dev/null 2>&1
-  if ! oh_aspetta "$OH_PORTA" 900 || ! px_prova; then
-    px_indietro; return 1
+  if ! oh_pronto "$OH_PORTA" 900; then
+    log "OpenHAB non risponde su sitemap e thing dopo 15 minuti"; px_indietro; return 1
   fi
+  # qualche tentativo: appena pronto, un servizio di OpenHAB puo' ancora mancare
+  for i in 1 2 3 4 5 6; do
+    px_prova && break
+    (( i < 6 )) || { px_indietro; return 1; }
+    log "riprovo fra 20 secondi ($i/5)"; sleep 20
+  done
   command -v logger >/dev/null 2>&1 && logger -t arfea-sicurezza "OpenHAB su 127.0.0.1:$OH_PORTA, da fuori la 8080 passa dal filtro arfea-openhab-proxy (Redmine #809, #825)"
   return 0
 }
@@ -729,7 +780,8 @@ regole() {
 }
 attese() { [[ -n $P ]] && echo 5 || echo 4; }
 if [[ ${1:-} == ritorno ]]; then
-  systemctl disable --now arfea-firewall-oh2.timer arfea-firewall-oh2.service >/dev/null 2>&1
+  systemctl stop arfea-firewall-oh2.timer arfea-firewall-oh2.service >/dev/null 2>&1
+  systemctl disable arfea-firewall-oh2.timer arfea-firewall-oh2.service >/dev/null 2>&1
   logger -t arfea-sicurezza "firewall: nessuna conferma, tolto (ritorno indietro)" 2>/dev/null
   set -- togli
 fi
@@ -763,7 +815,7 @@ firewall_parte() {
   fi
   porte=$(fw_porte)
   [[ -n $(nr_dashboard) ]] && log "Node-RED con la dashboard: la 1880 resta aperta alla LAN"
-  aperte=$(ss -Hltn 2>/dev/null | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|::1|\[::ffff:127\.)' | sed 's/.*://' | sort -un | grep -xE "$(tr ',' '|' <<<"$porte")" | paste -sd, -)
+  aperte=$(ss -Hltn 2>/dev/null | awk '{print $4}' | grep -vE "$LOCALE" | sed 's/.*://' | sort -un | grep -xE "$(tr ',' '|' <<<"$porte")" | paste -sd, -)
   case $MODE in
     conferma)
       systemctl stop arfea-firewall-oh2-ritorno.timer >/dev/null 2>&1
@@ -771,7 +823,7 @@ firewall_parte() {
       fw_attivo || esito "errore" "da confermare, ma la catena non c'e' piu' (ritorno gia' scattato?)"
       esito "confermato" "firewall fisso: porte $porte chiuse alla LAN" ;;
     togli)
-      systemctl disable --now arfea-firewall-oh2.timer arfea-firewall-oh2.service >/dev/null 2>&1
+      spegni arfea-firewall-oh2.timer arfea-firewall-oh2.service
       [[ -x $FW_BIN ]] && "$FW_BIN" togli
       rm -f "$FW_UNIT" "$FW_TIMER" "${FW_TIMER%.timer}-controlla.service" "$FW_BIN" "$FW_PORTE"; systemctl daemon-reload
       esito "tolto" "firewall ARFEA-OH2 tolto" ;;

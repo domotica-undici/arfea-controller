@@ -2347,6 +2347,9 @@ deploy_arfea_skeleton() {
 dedupe_managed_items() {
   local items_file="$DEST/conf/items/arfea.items"
   local db="$DEST/userdata/jsondb/org.openhab.core.items.Item.json"
+  # OpenHAB 2.x: il file ha ancora il nome vecchio, lo rinomina l'aggiornamento
+  # al primo avvio del container, dopo questo script (Redmine #844)
+  [[ -f "$db" ]] || db="$DEST/userdata/jsondb/org.eclipse.smarthome.core.items.Item.json"
   [[ -f "$items_file" && -f "$db" ]] || return 0
   python3 - "$items_file" "$db" <<'PY' || warn "item doppioni non tolti dal JSONDB: restano, con un warning a ogni avvio"
 import json, re, sys

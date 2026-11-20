@@ -962,7 +962,7 @@ per tutte le versioni intermedie). Prima di avviarlo lo script prepara la copia:
 |---|---|
 | script Jython da `automation/jsr223/python` a `automation/jython`, librerie in `automation/jython/lib` | dal 4.2/5.x il Jython legge solo lì, e gli script rimasti in `jsr223` **non si caricano, senza un errore nel log** |
 | JS Scripting aggiunto agli addon | lo vogliono `arfea_controller.js` e `arfea_system.js` e le trasformazioni `JS(...)`; il 3.x non ce l'ha |
-| item doppioni di `arfea.items` tolti dal JSONDB | il vecchio HABApp ARFEA li creava via REST (`users_list`, `send_message`, `timeSlot`, ...) |
+| item doppioni di `arfea.items` tolti dal JSONDB | il vecchio HABApp ARFEA (e il Jython ARFEA 2.x di OpenHAB 2) li creava via REST (`users_list`, `send_message`, `timeSlot`, ...). Da un OpenHAB 2.x il file è ancora `org.eclipse.smarthome.core.items.Item.json`: lo rinomina l'aggiornamento al primo avvio (Redmine #844) |
 | `default = ...` tolto da Strategies nei `.persist` | dal 5.1 rende il file illeggibile (solo se ogni voce ha già le sue strategie, altrimenti lo segnala) |
 | log di HABApp relativi, vecchie regole `system/arfea.py`, `system/time.py`, `tools/tools.py` messe da parte | percorsi dell'host inesistenti nel container (HABApp in loop); le regole le sostituiscono `arfea_system.js` e `aasystem/tools.py` |
 | `logging.yml` di un HABApp vecchio (con `MemoryHandler`) messo da parte | HABApp 25 lo segnala come errore a ogni avvio, e con tutto a ERROR non si vedono gli avvisi; il controller mette il suo (WARN) |
@@ -2195,8 +2195,11 @@ per default.
 ./script/sicurezza-centraline.sh password-openhab --centralina <nome> --apply
 ```
 
-La prova a vuoto elenca gli utenti con password banale e controlla che la
-console Karaf di OpenHAB risponda. Con `--apply` (Redmine #799), per ognuno:
+La prova a vuoto dice, per ogni utente di OpenHAB, se la password è banale, nota
+(è in `.credentials` del controller ed è quella giusta) o non nota, e se la
+basic auth del REST è accesa (allora app e script possono entrare con utente e
+password). Controlla anche che la console Karaf risponda. Con `--apply`
+(Redmine #799), per ogni utente con password banale:
 - password nuova casuale (20 caratteri) dalla console Karaf, con OpenHAB acceso:
   niente riavvio;
 - controllo sull'hash di `users.json` che la password nuova sia quella giusta;
@@ -2208,6 +2211,18 @@ console Karaf di OpenHAB risponda. Con `--apply` (Redmine #799), per ognuno:
 Chi entrava con la password vecchia (un tecnico, l'app del cliente con l'admin)
 deve usare quella nuova. Se la console Karaf ha una password diversa da quella
 di serie, l'azione si ferma senza cambiare niente.
+
+Un utente con cui entra un servizio acceso non si tocca (Redmine #826): HABApp
+con `user` e `password` in `config.yml` invece del token, o il nodo controller
+di Node-RED con utente e password. Cambiando la password si fermerebbero: su un
+impianto il vecchio HABApp della termoregolazione, su due il ponte di Node-RED
+verso Undici. Il riepilogo dice «da vedere»: prima si passa il servizio al
+token, poi si cambia la password. Funziona anche sul vecchio compose (container
+`<progetto>-openhab-1`): lì non c'è il controller, e la password sta solo sul PC.
+
+arfea-manager mostra la password dell'admin nel pannello info, sopra openHAB
+Cloud: la legge da `.credentials` o dalla copia sul PC, e solo se combacia con
+OpenHAB.
 
 #### Cartelle `.deleted`
 
@@ -2321,7 +2336,11 @@ si fa chiudendo, col pacchetto `oh2`:
 ```
 
 Il pacchetto fa tre cose, con **un solo riavvio** di OpenHAB (qualche minuto fermo
-su una Raspberry 3). Sulle centraline col controller non fa niente.
+su una Raspberry 3). Sulle centraline col controller non fa niente. Se la
+connessione cade a metà (VPN, Ctrl+C sul PC), sulla centralina lo script va
+avanti fino in fondo (#830): cosa ha fatto si legge in
+`/var/log/arfea-sicurezza-oh2.log`, e la prova a vuoto dice com'è. Il firewall,
+senza la conferma del PC, dopo 5 minuti si toglie da solo.
 
 1. **Log4Shell** (#806). OpenHAB 2 ha dentro log4j 2.8.2 (OpenHAB 2.3) o 2.12.1
    (2.5): basta che scriva nel log un testo scelto da fuori, per esempio un comando
@@ -2353,9 +2372,12 @@ su una Raspberry 3). Sulle centraline col controller non fa niente.
      flotta quel sito non lo usava nessuno (log vuoti);
    - con ufw acceso le connessioni rinviate passano (ufw vedrebbe la 18080) solo
      se ufw apriva la 8080 a tutti; se no lo script si ferma e non cambia niente;
-   - dopo il riavvio si prova da solo: richieste finte dalla LAN e dalla VPN al
-     filtro, e un client finto in un namespace di rete che chiama la 8080 come un
-     telefono in LAN. Se non va, rimette tutto com'era, nginx di prima compreso;
+   - dopo il riavvio aspetta che OpenHAB risponda su sitemap e thing (`/rest/`
+     arriva dopo una trentina di secondi, il resto anche minuti dopo: su un
+     impianto la prova fatta troppo presto è fallita, #830). Poi si prova da solo:
+     richieste finte dalla LAN e dalla VPN al filtro, e un client finto in un
+     namespace di rete che chiama la 8080 come un telefono in LAN, fino a sei volte.
+     Se non va, rimette tutto com'era, nginx di prima compreso;
    - il rinvio lo rimette il servizio a ogni avvio e un timer ogni 10 minuti. Se
      manca, OpenHAB da fuori non risponde (resta chiuso, non aperto).
 

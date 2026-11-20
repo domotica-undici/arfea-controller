@@ -293,12 +293,18 @@ for i in "${!T_LABEL[@]}"; do
       elif $APPLY; then o=$(remoto "$i" 2400 "$parte" applica)
       else o=$(remoto "$i" 900 "$parte" rilievo); fi
       e=$(esito_di "$o"); s=$(cut -d'|' -f2 <<<"$e"); n=$(cut -d'|' -f3- <<<"$e")
-      [[ -n $e ]] || { s=errore; n=$(grep . <<<"$o" | tail -1 | cut -c1-90); n=${n:-nessuna risposta (timeout?)}; }
+      if [[ -z $e ]] && $APPLY; then
+        # connessione caduta: sulla centralina sicurezza-oh2.sh va avanti fino in fondo
+        s=errore; n="connessione persa a meta': sulla centralina lo script va avanti (registro in /var/log/arfea-sicurezza-oh2.log); fra qualche minuto rilancia la prova a vuoto"
+      elif [[ -z $e ]]; then
+        s=errore; n=$(grep . <<<"$o" | tail -1 | cut -c1-90); n=${n:-nessuna risposta (timeout?)}
+      fi
       out+="   [$parte]"$'\n'"$(mostra "$o")"$'\n'
       if $APPLY && [[ $s == "da confermare" ]]; then
         c=$(remoto_nuovo "$i" 120 firewall conferma)
         if [[ $(esito_di "$c" | cut -d'|' -f2) == confermato ]]; then
-          out+="   firewall confermato con una connessione SSH nuova"$'\n'; s=fatto; n="$n; firewall confermato"
+          out+="   firewall confermato con una connessione SSH nuova"$'\n'; n="$n; firewall confermato"
+          if [[ $n == *"NON fatto"* ]]; then s="in parte"; else s=fatto; fi
         else
           out+="   ATTENZIONE: la connessione SSH nuova non conferma ($(grep . <<<"$c" | tail -1 | cut -c1-80)): il firewall si toglie da solo fra 5 minuti"$'\n'
           s=errore; n="$n; firewall NON confermato, si toglie da solo"

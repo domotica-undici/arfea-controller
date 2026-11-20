@@ -467,14 +467,110 @@ if modo == 'deboli':
 elif modo == 'vale':
     ph, s = utenti.get(sys.argv[3], (None, None))
     sys.exit(0 if ph and h(os.environ.get('OH_PW', ''), s) == ph else 1)
+elif modo == 'stato':
+    # Una riga "nome banale|nota|ignota" per utente. nota = la password in
+    # .credentials del controller (<K>_USER e <K>_PASS) e' quella giusta.
+    cred = {}
+    try:
+        for r in open(sys.argv[3]):
+            k, _, v = r.rstrip('\n').partition('=')
+            if k and not k.startswith('#'):
+                cred[k] = v
+    except OSError:
+        pass
+    note = {cred[k]: cred[k[:-5] + '_PASS'] for k in cred
+            if k.endswith('_USER') and cred.get(k[:-5] + '_PASS')}
+    for n, (ph, s) in utenti.items():
+        if any(h(c, s) == ph for c in dict.fromkeys([n, 'admin', 'openhab', 'habopen', 'password'])):
+            print(n, 'banale')
+        elif n in note and h(note[n], s) == ph:
+            print(n, 'nota')
+        else:
+            print(n, 'ignota')
 PY
+}
+# Richieste REST rifiutate per utente e password (AuthFilter: "Wrong password",
+# basic auth spenta, ...), nel log di OpenHAB di adesso: "N da IP, ...". Dopo il
+# cambio di una password dicono chi entrava ancora con quella vecchia (#826).
+oh_rifiuti_password() {
+  local l
+  for l in "$DATA/openhab/userdata/logs/openhab.log" /var/log/openhab/openhab.log; do
+    [[ -f $l ]] || continue
+    grep -h 'Unauthorized API request from' "$l" 2>/dev/null | grep -iE 'password|basic|credential' \
+      | sed -n 's/.*request from \([^:]*\):.*/\1/p' | sort | uniq -c | sort -rn | head -5 \
+      | awk '{printf "%s%s da %s", (NR > 1 ? ", " : ""), $1, $2}'
+    return 0
+  done
+}
+# Basic auth del REST accesa? Allora utente e password servono anche ad app e
+# script (di serie e' spenta: si entra col token). Dice dove, o niente.
+oh_basic_auth() {
+  local f
+  for f in "$DATA/openhab/userdata/config/org/openhab/restauth.config" \
+           /var/lib/openhab/config/org/openhab/restauth.config; do
+    grep -qsE 'allowBasicAuth *= *B?"?true' "$f" && { echo "${f##*/}"; return 0; }
+  done
+  for f in "$DATA/openhab/conf/services/runtime.cfg" /etc/openhab/services/runtime.cfg; do
+    grep -qsE '^[[:space:]]*org\.openhab\.restauth:allowBasicAuth[[:space:]]*=[[:space:]]*true' "$f" && { echo "${f##*/}"; return 0; }
+  done
+  return 0
 }
 # Console Karaf di OpenHAB in docker, con la password di serie (habopen; l'utente
 # lo prende il client da users.properties). I comandi passano da stdin; Karaf esce
 # sempre con 0: l'esito si controlla su users.json. Se la console ha un'altra
 # password non entra, e non si cambia niente.
 karaf() {
-  timeout 60 docker exec -i openhab /openhab/runtime/bin/client -p habopen 2>&1
+  timeout 60 docker exec -i "${OHC:-openhab}" /openhab/runtime/bin/client -p habopen 2>&1
+}
+# Container di OpenHAB: quello del controller (openhab) o del vecchio compose
+# (<progetto>-openhab-1, <progetto>_openhab_1). Vuoto se non gira.
+oh_container() {
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -xE 'openhab|[A-Za-z0-9_.-]+[-_]openhab[-_][0-9]+' | head -1
+}
+# Chi entra in OpenHAB con utente e password invece che col token: HABApp
+# (config.yml, sezione openhab) e il nodo controller di Node-RED (flows.json),
+# solo nei container accesi. Cambiando la password si fermerebbero: su un
+# impianto il vecchio HABApp della termoregolazione, su due il ponte di Node-RED
+# verso Undici (Redmine #826). Una riga "utente|dove" per ognuno. Un HABApp
+# spento non conta: il controller, quando lo accende, gli scrive il token.
+oh_chi_usa_password() {
+  command -v docker >/dev/null 2>&1 || return 0
+  local c img src m files=()
+  while read -r c img; do
+    [[ -n $c ]] || continue
+    case "${img,,} ${c,,}" in
+      *habapp*|*node-red*|*nodered*) ;;
+      *) continue ;;
+    esac
+    for src in $(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$c" 2>/dev/null); do
+      [[ -d $src ]] || continue
+      [[ -f $src/config.yml && "${img,,} ${c,,}" == *habapp* ]] && files+=("$src/config.yml")
+      for m in "$src"/flows*.json; do
+        [[ -f $m && $m != *_cred* ]] && files+=("$m")
+      done
+    done
+  done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  python3 - "${files[@]}" <<'PY'
+import json, re, sys
+for f in dict.fromkeys(sys.argv[1:]):
+    try:
+        if f.endswith('.yml'):
+            sez = re.search(r'^openhab:[^\n]*\n((?:[ \t].*\n?|\n)*)', open(f).read(), re.M)
+            if not sez:
+                continue
+            u = re.search(r'^\s+user:\s*["\']?([^"\'\s#]*)', sez.group(1), re.M)
+            p = re.search(r'^\s+password:\s*["\']?([^"\'\s#]*)', sez.group(1), re.M)
+            if u and u.group(1) and not u.group(1).startswith('oh.') and p and p.group(1):
+                print(u.group(1) + '|HABApp (' + f + ')')
+        else:
+            for n in json.load(open(f)):
+                t = n.get('type', '') if isinstance(n, dict) else ''
+                if t.startswith('openhab') and 'controller' in t and n.get('username') and n.get('password'):
+                    print(n['username'] + '|Node-RED (' + f + ')')
+    except Exception:
+        pass
+PY
 }
 cred_salva() {  # cred_salva <utente> <password>: in .credentials del controller (0600)
   local f=$DATA/arfea-controller/.credentials k
@@ -499,15 +595,55 @@ cred_salva() {  # cred_salva <utente> <password>: in .credentials del controller
 # su stdout in una riga PASSWORD|utente|password: sicurezza-centraline.sh non la
 # mostra e la salva sul PC.
 password_openhab() {
-  local f deboli u pw out cosa=() errori=()
+  local f deboli u c pw out cosa=() errori=() stato basic note ignote riass usi uso bloccati=() resto="" rif
   f=$(oh_users_json)
   [[ -n $f ]] || esito "saltato" "nessun users.json di OpenHAB (OpenHAB 2 o assente)"
-  deboli=$(oh_password deboli "$f")
-  [[ -n $deboli ]] || esito "a posto" "nessun utente OpenHAB con password banale"
-  log "utenti con password banale: $deboli"
-  if [[ $f != "$DATA"/* ]] || ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx openhab; then
-    esito "da fare a mano" "OpenHAB non e' il container del controller: password banale per $deboli, cambiarla dalla UI"
+  stato=$(oh_password stato "$f" "$DATA/arfea-controller/.credentials")
+  [[ -n $stato ]] || esito "saltato" "nessun utente OpenHAB con password"
+  while read -r u c; do
+    case $c in
+      banale) log "utente $u: password banale" ;;
+      nota)   log "utente $u: password nota (in .credentials, giusta)" ;;
+      *)      log "utente $u: password non banale, ma non nota (non e' in .credentials o non e' quella)" ;;
+    esac
+  done <<<"$stato"
+  deboli=$(awk '$2 == "banale" {printf "%s ", $1}' <<<"$stato"); deboli=${deboli% }
+  note=$(awk '$2 == "nota" {printf "%s ", $1}' <<<"$stato"); note=${note% }
+  ignote=$(awk '$2 == "ignota" {printf "%s ", $1}' <<<"$stato"); ignote=${ignote% }
+  riass="${note:+nota per $note}"
+  [[ -n $ignote ]] && riass+="${riass:+; }non nota per $ignote"
+  basic=$(oh_basic_auth)
+  if [[ -n $basic ]]; then
+    log "ATTENZIONE: basic auth del REST accesa ($basic): app e script possono entrare con utente e password"
+    riass+="${riass:+; }basic auth accesa"
   fi
+  rif=$(oh_rifiuti_password)
+  if [[ -n $rif ]]; then
+    log "ATTENZIONE: richieste REST rifiutate per utente e password nel log di OpenHAB: $rif (un'app o uno script con la password vecchia?)"
+    riass+="${riass:+; }rifiutate per password: $rif"
+  fi
+  [[ -n $deboli ]] || esito "a posto" "nessuna password banale${riass:+; $riass}"
+  log "utenti con password banale: $deboli"
+  OHC=$(oh_container)
+  if [[ $f != "$DATA"/* || -z $OHC ]]; then
+    esito "da fare a mano" "OpenHAB non e' in un container: password banale per $deboli, cambiarla dalla UI"
+  fi
+  # Chi entra con la password banale si fermerebbe: quell'utente si salta
+  usi=$(oh_chi_usa_password)
+  for u in $deboli; do
+    uso=$(awk -F'|' -v u="$u" '$1 == u {print $2}' <<<"$usi" | paste -sd, -)
+    if [[ -n $uso ]]; then
+      log "$u: entra con la password $uso: cambiandola si ferma. Prima va messo il token, poi si cambia"
+      bloccati+=("$u da $(sed -e 's/ ([^)]*)//g' <<<"$uso")")
+    else
+      resto+="${resto:+ }$u"
+    fi
+  done
+  if [[ -z $resto ]]; then
+    esito "da vedere" "password banale, ma con questa entra ${bloccati[*]}: prima il token, poi si cambia${riass:+; $riass}"
+  fi
+  deboli=$resto
+  [[ ${#bloccati[@]} -gt 0 ]] && riass+="${riass:+; }saltato ${bloccati[*]} (entra con la password)"
   out=$(echo 'openhab:users list' | karaf)
   if ! grep -qE 'admin|user' <<<"$out" || grep -qiE 'command not found|authentication|failed|refused' <<<"$out"; then
     log "risposta della console: $(grep . <<<"$out" | tail -2 | tr '\n' ' ' | cut -c1-160)"
@@ -515,7 +651,7 @@ password_openhab() {
   fi
   if [[ $MODE != applica ]]; then
     log "console Karaf: risponde"
-    esito "da cambiare" "password banale per $deboli (--apply: password nuova, sessioni chiuse, OpenHAB acceso)"
+    esito "da cambiare" "password banale per $deboli (--apply: password nuova, sessioni chiuse, OpenHAB acceso)${riass:+; $riass}"
   fi
   for u in $deboli; do
     if [[ ! $u =~ ^[A-Za-z0-9._@-]+$ ]]; then errori+=("$u: nome con caratteri strani, da fare a mano"); continue; fi
@@ -538,16 +674,20 @@ password_openhab() {
       continue
     fi
     echo "PASSWORD|$u|$pw"
-    cred_salva "$u" "$pw" || errori+=("$u: cambiata ma non salvata in .credentials (c'e' la copia sul PC)")
+    if [[ -d $DATA/arfea-controller ]]; then
+      cred_salva "$u" "$pw" || errori+=("$u: cambiata ma non salvata in .credentials (c'e' la copia sul PC)")
+      log "$u: password cambiata, sessioni chiuse, salvata in $DATA/arfea-controller/.credentials"
+    else  # vecchio compose, senza controller
+      log "$u: password cambiata, sessioni chiuse; niente controller: la password sta solo sul PC"
+    fi
     printf 'openhab:users clearSessions %s\n' "$u" | karaf >/dev/null
     command -v logger >/dev/null 2>&1 && logger -t arfea-sicurezza "password OpenHAB di '$u' cambiata (era banale, Redmine #799)"
-    log "$u: password cambiata, sessioni chiuse, salvata in $DATA/arfea-controller/.credentials"
     cosa+=("$u")
   done
   if [[ ${#errori[@]} -gt 0 ]]; then
     local j; j=$(printf '%s; ' "${errori[@]}"); esito "errore" "${cosa[*]:+cambiata per ${cosa[*]}; }${j%; }"
   fi
-  esito "cambiata" "password nuova per ${cosa[*]} (in .credentials e sul PC)"
+  esito "cambiata" "password nuova per ${cosa[*]} ($([[ -d $DATA/arfea-controller ]] && echo 'in .credentials e sul PC' || echo 'solo sul PC'))${riass:+; $riass}"
 }
 
 # --------------------------------------------------------------------------- cestini
@@ -663,9 +803,10 @@ servizi_vecchi() {
       saltati+=("samba (collegati adesso: ${cl% })")
     else
       [[ -d /etc/samba ]] && cp -a /etc/samba "$bk/" 2>/dev/null
-      # una per una: con un'unita' che non c'e', "disable --now a b c" non ferma
-      # nemmeno le altre (su una centralina smbd e' rimasto acceso e apt non lo toglieva)
-      for c in smbd nmbd samba-ad-dc; do systemctl disable --now "$c" >/dev/null 2>&1; done
+      # stop e disable separati, una unita' per volta: su Debian 9 (systemd 232)
+      # "disable --now" di un servizio con lo script in /etc/init.d disabilita ma non
+      # ferma (Redmine #831; su una centralina smbd e' rimasto acceso)
+      for c in smbd nmbd samba-ad-dc; do systemctl stop "$c" >/dev/null 2>&1; systemctl disable "$c" >/dev/null 2>&1; done
       if pkg_ok samba && ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=120 purge samba >/dev/null 2>&1; then
         systemctl mask smbd nmbd samba-ad-dc >/dev/null 2>&1
         errori+=("samba: apt non lo toglie, servizi spenti e mascherati")
@@ -695,7 +836,7 @@ servizi_vecchi() {
       saltati+=("ser2net (collegati adesso: ${cl% })")
     else
       cp -a /etc/ser2net.conf /etc/ser2net.yaml "$bk/" 2>/dev/null
-      systemctl disable --now ser2net >/dev/null 2>&1
+      systemctl stop ser2net >/dev/null 2>&1; systemctl disable ser2net >/dev/null 2>&1    # non "disable --now" (#831)
       if pkg_ok ser2net && ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o DPkg::Lock::Timeout=120 purge ser2net >/dev/null 2>&1; then
         systemctl mask ser2net >/dev/null 2>&1
         errori+=("ser2net: apt non lo toglie, servizio spento e mascherato")
