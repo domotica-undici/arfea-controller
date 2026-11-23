@@ -691,7 +691,14 @@ diventa `.bash_profile.disabled-arfea` (Redmine #398, #399). openHABian resta se
 lo nomina ancora, e `/etc/init.d/openhabian-config` (mette il governor della CPU) se è attivo
 all'avvio: lo script lo dice. Alla fine controlla che del nativo non resti niente (pacchetti,
 servizi, processi, cartelle, repository) e scrive cosa è rimasto; senza `--nativo` elenca
-cosa c'è ancora. Dopo non si torna più al nativo. Con `--pacchetti` toglie i pacchetti che al controller non servono,
+cosa c'è ancora. Dopo non si torna più al nativo. Sempre con `--nativo`, quando del nativo
+non resta niente, porta a **9001:9001** l'utente e il gruppo `openhab` dell'host: dove c'era
+il nativo sono quelli del pacchetto (per esempio 110:115), mentre il container e le
+installazioni nuove usano 9001, e un `chown openhab:` fatto a mano darebbe i file di
+`/opt/docker_store/openhab` a un utente che il container non è (Redmine #869). Lo fa solo se
+l'uid e il gid 9001 sono liberi e nessun processo gira con l'utente; chi ha `openhab` come
+gruppo primario lo segue, e i file dell'host con l'uid o il gid vecchi si ripassano, mai in
+`/var/lib/docker`, `/var/lib/containerd` e `/opt/docker_store`. Senza `--nativo` lo dice e basta. Con `--pacchetti` toglie i pacchetti che al controller non servono,
 ognuno solo se regge la sua condizione: OpenJDK se niente di nativo usa Java (Undici,
 OpenHAB, un altro servizio), `linux-firmware` col kernel Hardkernel 4.9 e nessun dispositivo
 wifi o bluetooth (da `/media/boot` si avvia senza, e il pacchetto non ha script di rimozione;
@@ -738,7 +745,9 @@ container parte (`bpf_prog_query(BPF_CGROUP_DEVICE) failed`): la build del contr
 falliva coi servizi nativi già fermi. Lo script aggiunge allora
 `systemd.unified_cgroup_hierarchy=0` agli argomenti di boot (`/media/boot/boot.ini` o
 `/boot/armbianEnv.txt`, copia in `/root`), come hanno le altre centraline, ed esce
-chiedendo di riavviare e rilanciare.
+chiedendo di riavviare e rilanciare. Abilita anche `docker.service` se non lo è: con il solo
+`docker.socket` Docker risponde lo stesso, ma al riavvio controller e OpenHAB partirebbero
+solo alla prima chiamata sul socket (Redmine #870).
 
 **UFW con le regole IPv6 a metà** (Redmine #300): con `iptables-nft` sul kernel 4.9 il
 modulo `ip6_tables` non si carica da solo, `ufw.service` fallisce a ogni avvio su

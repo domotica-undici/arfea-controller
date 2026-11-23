@@ -39,7 +39,8 @@
 #     openhabian-config, /etc/openhabian.conf, il .bash_profile che al login da'
 #     "openhab3_is_installed: command not found") e i mount /srv/openhab-*. Alla
 #     fine controlla che non resti niente. Dopo, tornare al nativo non e' piu'
-#     possibile. Senza --nativo dice cosa resta del nativo;
+#     possibile. Senza --nativo dice cosa resta del nativo. Poi l'utente e il gruppo
+#     openhab dell'host a 9001:9001 come nel container (Redmine #869);
 #   - con --pacchetti: i pacchetti che al controller non servono, ognuno solo se
 #     la sua condizione regge (OpenJDK se niente di nativo usa Java, linux-firmware
 #     col kernel Hardkernel 4.9 senza wifi/BT, nemmeno una chiavetta ancora CD-ROM,
@@ -376,6 +377,68 @@ if $NATIVO; then
   fi
 elif ! $NATIVO_ASKED && [[ -n "$nat" ]]; then
   echo "OpenHAB nativo ancora sull'host (lo toglie --nativo):"; sed 's/^/  /' <<<"$nat"
+fi
+
+# 2b. L'utente openhab dell'host (Redmine #869). Dove c'era il nativo e' quello del
+#     pacchetto (per esempio 110:115), mentre il container e le installazioni nuove
+#     usano 9001:9001: sull'host i file di /opt/docker_store/openhab risultano di
+#     nessuno, e un "chown openhab:" li darebbe a un utente che il container non e'.
+#     Si allinea con --nativo, quando del nativo non resta niente (prima e' l'utente
+#     del pacchetto), se 9001 e' libero e nessun processo gira con l'utente. groupmod
+#     sposta anche chi ha openhab come gruppo primario. I file dell'host con l'uid o
+#     il gid vecchi si ripassano con find; mai in /var/lib/docker, /var/lib/containerd
+#     e /opt/docker_store, dove gli uid sono quelli dei container.
+oh_user_files() {  # oh_user_files <-uid|-gid> <numero>: i file dell'host con quell'uid o gid
+  local m
+  for m in $(findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,f2fs -o TARGET </dev/null); do
+    find "$m" -xdev \( -path /var/lib/docker -o -path /var/lib/containerd -o -path /opt/docker_store \) -prune \
+      -o "$1" "$2" -print0 2>/dev/null
+  done
+}
+oh_user_fix() {  # oh_user_fix [stato]: con "stato" dice soltanto com'e'
+  local u g who n
+  u=$(id -u openhab 2>/dev/null) || return 0
+  g=$(getent group openhab </dev/null | cut -d: -f3)
+  [[ "$u" == 9001 && "$g" == 9001 ]] && return 0
+  if [[ -z "$g" ]]; then
+    echo "utente openhab dell'host: $u, ma il gruppo openhab non c'e': resta com'e'"; return 0
+  fi
+  if [[ "${1:-}" == stato ]]; then
+    echo "utente openhab dell'host: $u:$g, il container usa 9001:9001 (lo allinea --nativo, quando del nativo non resta niente)"
+    return 0
+  fi
+  who=$(getent passwd 9001 </dev/null | cut -d: -f1)
+  if [[ -n "$who" && "$who" != openhab ]]; then
+    echo "utente openhab dell'host: $u:$g resta, l'uid 9001 e' gia' di $who"; return 0
+  fi
+  who=$(getent group 9001 </dev/null | cut -d: -f1)
+  if [[ -n "$who" && "$who" != openhab ]]; then
+    echo "utente openhab dell'host: $u:$g resta, il gid 9001 e' gia' di $who"; return 0
+  fi
+  if [[ "$u" != 9001 ]] && pgrep -u "$u" >/dev/null 2>&1; then
+    echo "utente openhab dell'host: $u:$g resta, gira ancora un processo con l'uid $u: $(pgrep -u "$u" -l | head -3 | tr '\n' ' ')"
+    return 0
+  fi
+  n=$( { [[ "$u" != 9001 ]] && oh_user_files -uid "$u"; [[ "$g" != 9001 ]] && oh_user_files -gid "$g"; } | tr -cd '\0' | wc -c)
+  echo "utente openhab dell'host: $u:$g -> 9001:9001 come nel container ($n file dell'host da ripassare)"
+  $APPLY || return 0
+  if [[ "$g" != 9001 ]] && ! groupmod -g 9001 openhab; then
+    echo "ERRORE: groupmod non riuscito, l'utente openhab resta $u:$g"; return 0
+  fi
+  if [[ "$u" != 9001 ]] && ! usermod -u 9001 openhab; then
+    echo "ERRORE: usermod non riuscito, l'utente openhab resta uid $u (il gruppo e' gia' 9001)"; return 0
+  fi
+  [[ "$u" != 9001 ]] && oh_user_files -uid "$u" | xargs -0 -r chown -h 9001
+  [[ "$g" != 9001 ]] && oh_user_files -gid "$g" | xargs -0 -r chgrp -h 9001
+  n=$( { [[ "$u" != 9001 ]] && oh_user_files -uid "$u"; [[ "$g" != 9001 ]] && oh_user_files -gid "$g"; } | tr -cd '\0' | wc -c)
+  echo "utente openhab dell'host: ora $(id -u openhab):$(getent group openhab </dev/null | cut -d: -f3)$( (( n > 0 )) && echo ", ma restano $n file con l'uid o il gid vecchi")"
+}
+if ! $DOPO; then
+  if $NATIVO_ASKED && { [[ -z "$(nat_left)" ]] || { ! $APPLY && $NATIVO; }; }; then
+    oh_user_fix
+  else
+    oh_user_fix stato
+  fi
 fi
 
 # 3. Immagini docker che nessun container usa e che arfea.yml non nomina

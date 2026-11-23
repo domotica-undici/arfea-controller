@@ -1086,6 +1086,13 @@ detect_native_serial() {
 # ═════════════════════════════════════════════════════════════════════════════
 ensure_docker() {
   if command -v docker &>/dev/null && docker info &>/dev/null; then
+    # docker info risponde anche col solo docker.socket (attivazione dal socket):
+    # con docker.service disabilitato, al riavvio Docker, il controller e OpenHAB
+    # partirebbero solo alla prima chiamata sul socket (Redmine #870)
+    if ! systemctl is-enabled --quiet docker 2>/dev/null; then
+      log "docker.service non parte all'avvio: lo abilito"
+      systemctl enable docker 2>/dev/null || warn "systemctl enable docker non riuscito: abilitalo a mano"
+    fi
     return 0
   fi
   if command -v docker &>/dev/null; then
