@@ -661,7 +661,15 @@ logger = logging.getLogger(__name__)
 #          MQTT con la QoS vuota): HABApp 26 lo rifiuta e resta in riavvio
 #          continuo, la 25.12 lo convertiva da sola in memoria. Lo converte il
 #          controller, nel provisioning e all'avvio, con una copia .bak (#828).
-VERSION = "1.9.8"
+#   1.9.9  Codice del controller invariato. A bordo il codice HABApp 26.10.1
+#          (#977, #978), che il controller installa all'avvio dove gira il
+#          26.10.0, anche senza la release 2026.12.01: con le valvole di zona
+#          on/off la caldaia non resta piu' accesa con le valvole chiuse, e una
+#          zona in antigelo ne esce. Template arfea.yml con Z-Wave JS UI 11.27.1
+#          e Zigbee2MQTT 2.14.4 per le installazioni nuove (#981, #982).
+#          pulizia-post-migrazione.sh: --nativo porta l'utente openhab
+#          dell'host a 9001:9001 (#869; non tocca --dopo-aggiornamento).
+VERSION = "1.9.9"
 
 # -- Globals initialised at startup -----------------------------------------
 
