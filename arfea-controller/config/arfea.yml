@@ -196,7 +196,7 @@ services:
   zwave-js-ui:
     enabled: false
     core: false
-    image: "zwavejs/zwave-js-ui:11.25.2"
+    image: "zwavejs/zwave-js-ui:11.27.1"
     container_name: zwave-js-ui
     restart_policy: unless-stopped
     ports:
@@ -211,7 +211,7 @@ services:
   zigbee2mqtt:
     enabled: false
     core: false
-    image: "koenkk/zigbee2mqtt:2.14.1"
+    image: "koenkk/zigbee2mqtt:2.14.4"
     container_name: zigbee2mqtt
     restart_policy: unless-stopped
     ports:

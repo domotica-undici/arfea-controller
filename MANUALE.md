@@ -1564,10 +1564,25 @@ Nella pagina di onboarding:
 - definire le **chiavi di crittografia** (S0/S2)
 - zona/region = **Europe**
 
+**Nuova intervista di un nodo dopo un aggiornamento.** Quando cambia il file di un
+dispositivo nel driver, zwave-js-ui segna il nodo con «config changed», ma non lo
+reintervista da solo: il nodo resta com'era. Una nuova intervista (dal pulsante
+*Re-interview*) applica il file nuovo, e può spostare i valori su un altro
+endpoint: cambiano allora i topic MQTT e i channel del binding zwavejs, e gli item
+collegati smettono di funzionare. Prima di reintervistare un nodo su un impianto
+in esercizio si leggono le note della release, e dopo si ricontrollano gli item.
+Caso noto (zwave-js-ui 11.27.1, release 2026.12.02, Redmine #981): sul Qubino Flush
+Dimmer Plus (ZMNHDD) il dimmer passa dall'endpoint 0 all'endpoint 1; i comandi
+all'endpoint 0 vengono ignorati e i suoi topic restano fermi.
+
 ### 6.6 Zigbee2MQTT (opzionale, porta 8090)
 Nella pagina di onboarding → serial:
 - nome porta = `/dev/zigbee`
 - stack = `ember`
+
+Con un adattatore deCONZ (ConBee, RaspBee) serve `serial.baudrate: 38400` in
+`configuration.yaml`: dalla 2.14.3 zigbee2mqtt, senza, parte a 115200 e non si
+avvia (Redmine #982).
 
 **Ogni impianto ha la sua rete Zigbee** (Redmine #387). Senza `network_key`,
 `pan_id` ed `ext_pan_id` in `configuration.yaml` zigbee2mqtt usa i suoi valori
