@@ -235,8 +235,12 @@ class Thermostat(HABApp.Rule):
         antiFreezeTemp = float(self.commons.antiFreezeTemp)
         if str(self.commons.season).lower() == "w" and self.device.ts.temperature <= antiFreezeTemp:
             log.debug("AntiFreeze check not passed for thermostat {}".format(self.name))
-            self._oldInternalMode = self.internalMode
-            self._oldInternalState = self.internalState
+            #lo stato di prima si salva solo entrando in antigelo. Salvato a ogni giro, dal
+            #secondo era gia' ANTIFREEZE: risalita la temperatura la zona tornava in antigelo
+            #e non ne usciva piu', con la valvola sempre aperta (Redmine #978)
+            if self.internalState != self.states.internalStates()["ANTIFREEZE"]:
+                self._oldInternalMode = self.internalMode
+                self._oldInternalState = self.internalState
             self.internalMode = self.states.internalModes()["HEAT"]
             self.internalState = self.states.internalStates()["ANTIFREEZE"]
         else:
@@ -292,8 +296,15 @@ class Thermostat(HABApp.Rule):
     Check where ambient temperature is, regarding the setpoint
     '''
     def run_hysteresis(self):
-        #stay in ANTIFREEZE or WINDOWSTOP if any
-        if self.internalState == self.states.internalStates()["WINDOWSTOP"] or self.internalState == self.states.internalStates()["ANTIFREEZE"]:
+        #a finestra aperta le valvole sono chiuse: la zona non deve chiamare il generatore,
+        #se no la caldaia resta accesa per una zona che non scalda (Redmine #977)
+        if self.internalState == self.states.internalStates()["WINDOWSTOP"]:
+            self._callHeatGenerator = False
+            self._callCoolGenerator = False
+            return
+
+        #stay in ANTIFREEZE if any
+        if self.internalState == self.states.internalStates()["ANTIFREEZE"]:
             return
 
         #if temperature is between the range, do not change status
@@ -790,7 +801,14 @@ class Thermostat(HABApp.Rule):
                 if self.internalState == self.states.internalStates()["BELOW_HYSTERESIS"]:
                     newState = 'ON'
                     #if currentGroupState != None and newState != currentGroupState: self.utils.sendCommandToItem(str(f'{self.name}_onoffvalves_{valveType}'), newState)
-                #elif self.internalState == self.states.internalStates()["INTO_HYSTERESIS"]: #do nothing
+                elif self.internalState == self.states.internalStates()["INTO_HYSTERESIS"]:
+                    #dentro la fascia di isteresi la valvola segue la chiamata della zona, come
+                    #il generatore: aperta finche' la zona chiama (e' scesa sotto setpoint - delta
+                    #e non ha ancora superato setpoint + delta), chiusa altrimenti.
+                    #Prima qui finiva nell'else e si chiudeva, mentre la chiamata restava accesa:
+                    #caldaia accesa con tutte le valvole chiuse (Redmine #977)
+                    calling = self._callHeatGenerator if valveType == 'heat' else self._callCoolGenerator
+                    newState = 'ON' if calling else 'OFF'
                 elif self.internalState == self.states.internalStates()["OVER_HYSTERESIS"]:
                     newState = 'OFF'
                     #if currentGroupState != None and newState != currentGroupState: self.utils.sendCommandToItem(str(f'{self.name}_onoffvalves_{valveType}'), newState)

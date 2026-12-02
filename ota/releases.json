@@ -1,7 +1,7 @@
 {
   "_commento": "Manifest delle versioni CERTIFICATE per le centraline ARFEA. Va pubblicato su controller.releases_url (es. https://cloud.domoticaundici.it/ota/releases.json). 'releases' è ordinato dalla più vecchia alla più recente: l'ordine definisce il percorso di upgrade attraversato dall'apply. 'latest' indica la versione bersaglio. Ogni release elenca i tag immagine certificati, sempre esatti (mai :latest o una major mobile come :11: l'apply scarica solo quando il tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno dell'installazione); l'apply scrive SOLO questi tag in arfea.yml. Dal controller 1.8.8 i servizi spenti ricevono solo il tag, senza download: l'immagine arriva quando vengono accesi. 'controller_min' (opzionale) blocca l'upgrade se il controller è troppo vecchio. 'migrations' (opzionale) elenca le versioni che hanno script migrations/<versione>/pre.sh|post.sh bundlati nel tarball OTA. 'habapp_code' (opzionale) è il CODICE HABApp (regole+librerie) versionato a parte dall'immagine: {version, url, sha256} del tarball prodotto da script/build-habapp-tarball.sh. version = engine+revisione (es. 25.12.0 -> 25.12.1) e può avanzare anche a immagine habapp invariata. L'apply lo scarica, verifica lo sha256, lo spacchetta e ri-provisiona; nel diff/UI compare come pseudo-servizio 'habapp-code'. Assente = nessun aggiornamento di codice per quella release.",
   "channel": "stable",
-  "latest": "2026.11.03",
+  "latest": "2026.12.01",
   "releases": [
     {
       "version": "2026.07.03",
@@ -258,9 +258,38 @@
       }
     },
     {
+      "version": "2026.12.01",
+      "date": "2026-12-02",
+      "notes": "Codice HABApp 26.10.1, termoregolazione (Redmine #977, #978). Con le valvole di zona on/off la caldaia restava accesa con tutte le valvole chiuse: nella fascia di isteresi (setpoint ± deltaSetpoint, 0,2 °C di default) la valvola si chiudeva, ma la zona continuava a chiamare la caldaia, e con la valvola chiusa la stanza non arrivava piu' a setpoint + 0,2. Ora la valvola segue la chiamata: aperta fino a setpoint + 0,2, poi chiusa insieme alla chiamata. Le stanze arrivano a setpoint + 0,2 invece di fermarsi a setpoint - 0,2. A finestra aperta la zona non chiama piu' la caldaia. Una zona entrata in antigelo per piu' di un minuto (anche un sensore a 0 all'avvio di HABApp) non ne usciva piu' e teneva la valvola aperta: ora esce quando la temperatura risale. Immagini invariate rispetto alla 2026.11.03: nessuna nota di rilascio da controllare, nessuna migrazione. La modifica non usa API di HABApp. Provata in locale su OpenHAB 5.2.3 e HABApp 26.10.1 con due zone, caldaia, finestra e antigelo. Resta da decidere (Redmine #979): l'antigelo apre la valvola ma non accende la caldaia, come prima.",
+      "controller_min": "1.9.8",
+      "images": {
+        "openhab": "openhab/openhab:5.2.3",
+        "habapp": "spacemanspiff2007/habapp:26.10.1",
+        "zwave-js-ui": "zwavejs/zwave-js-ui:11.25.2",
+        "mosquitto": "eclipse-mosquitto:2.1.2-alpine",
+        "zigbee2mqtt": "koenkk/zigbee2mqtt:2.14.1",
+        "node-red": "nodered/node-red:5.0.7-24-minimal",
+        "otbr": "openthread/border-router:sha-9802eb8"
+      },
+      "digests": {
+        "openhab": "sha256:fa50a6934dfd5bcbf21db18af66f2558f58c6c493ba23bdeb7a894e764507a99",
+        "habapp": "sha256:059071e3edc1b7983be3d0f4e1b5d5548cfca2518ff99c6b093feeb803058eaf",
+        "zwave-js-ui": "sha256:ac4874a3cbea61c0c60002a8fd8ae05104cc8eb2eae91aa05bd184972aa06853",
+        "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
+        "zigbee2mqtt": "sha256:fef0de769dcd04c27b3a6d277b61046eb96284bdd4198dcb1687c3a01b3020f3",
+        "node-red": "sha256:828be222da3c61b10eebb85d5192d1da98e3e5d59c2fc1d7e9cd7958e0a69314",
+        "otbr": "sha256:7d8a197026c6cb69df505ff45fdb195af3aa0fdf49b3c3b929ed9ddb2129a90c"
+      },
+      "habapp_code": {
+        "version": "26.10.1",
+        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.1.tar.xz",
+        "sha256": "47c40d8a2a1a6abbcac9b6c88d06c155dcb1109ac59960bc914580f69ca66a9a"
+      }
+    },
+    {
       "version": "2026.08-ESEMPIO",
       "date": "2026-08-15",
-      "notes": "ESEMPIO (non attivo: non è 'latest'). OpenHAB 5.2.3 e HABApp 26.10.1 + salto a Z-Wave JS UI 12 e una revisione del codice HABApp (26.10.1). Quando lo certifichi: porta 'latest' a questo valore, genera il tarball con script/build-habapp-tarball.sh e incolla url+sha256 reali in habapp_code; se servono fix immagine aggiungi migrations/2026.08-ESEMPIO/pre.sh.",
+      "notes": "ESEMPIO (non attivo: non è 'latest'). OpenHAB 5.2.3 e HABApp 26.10.1 + salto a Z-Wave JS UI 12 e una revisione del codice HABApp (26.10.2). Quando lo certifichi: porta 'latest' a questo valore, genera il tarball con script/build-habapp-tarball.sh e incolla url+sha256 reali in habapp_code; se servono fix immagine aggiungi migrations/2026.08-ESEMPIO/pre.sh.",
       "controller_min": "1.7.0",
       "migrations": [
         "2026.08-ESEMPIO"
@@ -271,8 +300,8 @@
         "zwave-js-ui": "zwavejs/zwave-js-ui:12"
       },
       "habapp_code": {
-        "version": "26.10.1",
-        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.1.tar.xz",
+        "version": "26.10.2",
+        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.2.tar.xz",
         "sha256": "SOSTITUIRE-CON-SHA256-REALE-DA-build-habapp-tarball.sh"
       }
     }

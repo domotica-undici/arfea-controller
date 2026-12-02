@@ -1491,6 +1491,25 @@ widget basta mandare a `loads_setup` un comando con i nomi degli item separati d
 virgola, nello stesso ordine (`a1_lineaCondizionatore,a2_forno`): la regola
 ricostruisce l'elenco e accoda i carichi non nominati.
 
+**Isteresi della termoregolazione.** Una zona chiama il generatore (caldaia in
+inverno, chiller in estate) quando la temperatura passa il setpoint di più di
+`deltaSetpoint` (0,2 °C di default): in inverno sotto setpoint − 0,2. Smette quando
+lo supera dall'altra parte: in inverno sopra setpoint + 0,2. In mezzo tiene la
+scelta di prima. Le valvole on/off della zona seguono la chiamata: aperte finché la
+zona chiama, chiuse dopo. Con la finestra aperta la valvola si chiude e la zona non
+chiama più. Il generatore si accende se almeno una zona chiama. Fino al codice
+26.10.0 nella fascia di mezzo la valvola si chiudeva ma la chiamata restava: con la
+valvola chiusa la stanza non arrivava a setpoint + 0,2, e la caldaia restava accesa con
+tutte le valvole chiuse. Dal codice 26.10.1 (release 2026.12.01, Redmine #977) le stanze
+arrivano a setpoint + 0,2 prima di chiudere.
+
+Sotto la temperatura antigelo (`antiFreezeTemp`, 6 °C di default, solo in inverno) la
+zona apre la valvola. Fino al codice 26.10.0 una zona rimasta in antigelo per più di un
+minuto non ne usciva più, e la valvola restava aperta per sempre (Redmine #978). Lo
+stesso succede se un sensore resta a 0: all'avvio di HABApp un item di temperatura
+`NULL` diventa 0. L'antigelo **non** accende la caldaia: la accende solo un'altra zona
+che chiama (Redmine #979, da decidere).
+
 **Motore e codice.** L'immagine HABApp (il motore) e il codice ARFEA hanno versioni
 diverse e si aggiornano anche separati. Il codice deve girare **sul motore di prima e
 su quello nuovo**: il tarball del controller porta a bordo il codice nuovo, e il
