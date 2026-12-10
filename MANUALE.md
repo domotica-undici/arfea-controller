@@ -2440,6 +2440,24 @@ senza la conferma del PC, dopo 5 minuti si toglie da solo.
    oppure sulla centralina `sudo /usr/local/sbin/arfea-firewall-oh2 ritorno`
    (toglie la catena e spegne servizio e timer).
 
+### 9.8 Ricollegare al cloud le centraline con OpenHAB 2
+
+Quando si riavvia il compose di openHAB Cloud sul server, le centraline con
+OpenHAB 2.x non si ricollegano da sole (Redmine #1076). Dal PC, con la VPN attiva:
+
+```bash
+./script/ricollega-cloud-oh2.sh            # toglie e rimette il servizio cloud
+./script/ricollega-cloud-oh2.sh --reboot   # riavvia OpenHAB (openhab2) via SSH
+```
+
+Lo script parte subito su tutte le OpenHAB 2.x che trova nella VPN: **non c'è la
+prova a vuoto**. Le altre versioni non le tocca.
+
+Spesso la disinstallazione del servizio cloud non va a buon fine, e la centralina
+resta scollegata: con `--reboot` non succede. Gli impianti ripartono tutti insieme
+e restano fermi qualche minuto. Si lancia dal PC e non dal server: le centraline
+accettano SSH solo con la chiave, e le chiavi stanno sul PC.
+
 ---
 
 ## 10. Risoluzione problemi comuni
