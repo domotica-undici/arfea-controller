@@ -196,7 +196,7 @@ services:
   zwave-js-ui:
     enabled: false
     core: false
-    image: "zwavejs/zwave-js-ui:11.27.1"
+    image: "zwavejs/zwave-js-ui:11.27.3"
     container_name: zwave-js-ui
     restart_policy: unless-stopped
     ports:

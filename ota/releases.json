@@ -1,7 +1,7 @@
 {
   "_commento": "Manifest delle versioni CERTIFICATE per le centraline ARFEA. Va pubblicato su controller.releases_url (es. https://cloud.domoticaundici.it/ota/releases.json). 'releases' è ordinato dalla più vecchia alla più recente: l'ordine definisce il percorso di upgrade attraversato dall'apply. 'latest' indica la versione bersaglio. Ogni release elenca i tag immagine certificati, sempre esatti (mai :latest o una major mobile come :11: l'apply scarica solo quando il tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno dell'installazione); l'apply scrive SOLO questi tag in arfea.yml. Dal controller 1.8.8 i servizi spenti ricevono solo il tag, senza download: l'immagine arriva quando vengono accesi. 'controller_min' (opzionale) blocca l'upgrade se il controller è troppo vecchio. 'migrations' (opzionale) elenca le versioni che hanno script migrations/<versione>/pre.sh|post.sh bundlati nel tarball OTA. 'habapp_code' (opzionale) è il CODICE HABApp (regole+librerie) versionato a parte dall'immagine: {version, url, sha256} del tarball prodotto da script/build-habapp-tarball.sh. version = engine+revisione (es. 25.12.0 -> 25.12.1) e può avanzare anche a immagine habapp invariata. L'apply lo scarica, verifica lo sha256, lo spacchetta e ri-provisiona; nel diff/UI compare come pseudo-servizio 'habapp-code'. Assente = nessun aggiornamento di codice per quella release.",
   "channel": "stable",
-  "latest": "2026.12.02",
+  "latest": "2026.12.03",
   "releases": [
     {
       "version": "2026.07.03",
@@ -304,6 +304,35 @@
         "openhab": "sha256:fa50a6934dfd5bcbf21db18af66f2558f58c6c493ba23bdeb7a894e764507a99",
         "habapp": "sha256:059071e3edc1b7983be3d0f4e1b5d5548cfca2518ff99c6b093feeb803058eaf",
         "zwave-js-ui": "sha256:c4c3e29af722a16cfd36fae01df83083fffa47e41c17236fa55ea257d6d3f3ec",
+        "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
+        "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",
+        "node-red": "sha256:828be222da3c61b10eebb85d5192d1da98e3e5d59c2fc1d7e9cd7958e0a69314",
+        "otbr": "sha256:7d8a197026c6cb69df505ff45fdb195af3aa0fdf49b3c3b929ed9ddb2129a90c"
+      },
+      "habapp_code": {
+        "version": "26.10.1",
+        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.1.tar.xz",
+        "sha256": "47c40d8a2a1a6abbcac9b6c88d06c155dcb1109ac59960bc914580f69ca66a9a"
+      }
+    },
+    {
+      "version": "2026.12.03",
+      "date": "2026-12-10",
+      "notes": "Z-Wave JS UI 11.27.3 (prima 11.27.1). OpenHAB, HABApp, codice HABApp, Mosquitto, Zigbee2MQTT, Node-RED e OTBR invariati; nessuna migrazione (Redmine #1077). Note controllate anche sul codice delle immagini (11.27.2 e 11.27.3; driver zwave-js da 15.32.4 a 15.34.0, server websocket da 3.12.0 a 3.13.0): nessuna breaking change. Gateway MQTT identico (stessi topic, payload e /set), settings.json invariata, Node 24.22.1 come prima; il server websocket arriva allo schema 53 e accetta ancora dallo 0 (il binding zwavejs di OpenHAB 5.2.3 chiede il 40). Driver: correzioni agli aggiornamenti firmware e alle risposte divise in piu' pezzi; file di pochi dispositivi. Attenzione allo Shelly Wave 1PM (QNSW-001P16): dal primo avvio, senza nuova intervista, i «Basic Set» che manda al controller (solo se il controller e' nel suo gruppo di associazione «SW1: On/Off») escono come evento su basic/endpoint_0/event, e basic/endpoint_0/currentValue resta fermo; il rele' non cambia. Nelle 36 centraline della flotta raggiungibili il 10/12 non ce ne sono. Provato in locale col controller finto di zwave-js (mock-server) e mosquitto 2.1.2: settings.json del template, 11.27.1 poi 11.27.3 sullo stesso store come fa l'apply, e ritorno alla 11.27.1: stessi topic (a parte l'evento dello Shelly), /set su rele', dimmer, setpoint e modo, api/writeValue, websocket con lo schema 40.",
+      "controller_min": "1.9.8",
+      "images": {
+        "openhab": "openhab/openhab:5.2.3",
+        "habapp": "spacemanspiff2007/habapp:26.10.1",
+        "zwave-js-ui": "zwavejs/zwave-js-ui:11.27.3",
+        "mosquitto": "eclipse-mosquitto:2.1.2-alpine",
+        "zigbee2mqtt": "koenkk/zigbee2mqtt:2.14.4",
+        "node-red": "nodered/node-red:5.0.7-24-minimal",
+        "otbr": "openthread/border-router:sha-9802eb8"
+      },
+      "digests": {
+        "openhab": "sha256:fa50a6934dfd5bcbf21db18af66f2558f58c6c493ba23bdeb7a894e764507a99",
+        "habapp": "sha256:059071e3edc1b7983be3d0f4e1b5d5548cfca2518ff99c6b093feeb803058eaf",
+        "zwave-js-ui": "sha256:22a3375f3b27410588f9f29d07559fc0a35f97ffbef85c93330a80f8d6fa029b",
         "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
         "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",
         "node-red": "sha256:828be222da3c61b10eebb85d5192d1da98e3e5d59c2fc1d7e9cd7958e0a69314",
