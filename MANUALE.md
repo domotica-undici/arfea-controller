@@ -683,7 +683,8 @@ riporta a 1 GB in pochi giorni (Redmine #367). Toglie anche il repository apt di
 `--nativo`, solo col container `openhab` sano, toglie l'OpenHAB nativo, 2.x compreso: i
 pacchetti `openhab*` senza purge (il purge cancellerebbe l'utente `openhab`, che su openHABian
 possiede `/opt` e `/srv`), le cartelle, i conffile rimasti (`/etc/default/openhab`,
-`/etc/openhab-cli`, `/etc/profile.d/openhab.sh`), le unità, i mount `/srv/openhab-*`, il
+`/etc/openhab-cli`, `/etc/profile.d/openhab.sh`), le unità, i mount `/srv/openhab*`
+(anche le righe di `/etc/fstab` di openHABian con OpenHAB 2, Redmine #1126), il
 repository apt di OpenHAB con la sua chiave e openHABian (`/opt/openhabian`,
 `openhabian-config`, `/etc/openhabian.conf`). Il `~/.bash_profile` di openHABian, che al
 login dà `openhab3_is_installed: command not found` e gli errori di `version.properties`,

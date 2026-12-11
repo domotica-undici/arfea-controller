@@ -37,7 +37,7 @@
 #     2.x compreso (pacchetti senza purge, cartelle, conffile rimasti, unita'), il
 #     repository apt di OpenHAB con la sua chiave, openHABian (/opt/openhabian,
 #     openhabian-config, /etc/openhabian.conf, il .bash_profile che al login da'
-#     "openhab3_is_installed: command not found") e i mount /srv/openhab-*. Alla
+#     "openhab3_is_installed: command not found") e i mount /srv/openhab*. Alla
 #     fine controlla che non resti niente. Dopo, tornare al nativo non e' piu'
 #     possibile. Senza --nativo dice cosa resta del nativo. Poi l'utente e il gruppo
 #     openhab dell'host a 9001:9001 come nel container (Redmine #869);
@@ -260,6 +260,10 @@ OH_PATHS=(/etc/openhab /etc/openhab2 /var/lib/openhab /var/lib/openhab2 /usr/sha
           /etc/systemd/system/openhab.service /etc/systemd/system/openhab2.service
           /etc/systemd/system/openhab.service.d /etc/systemd/system/openhab2.service.d
           /root/.firemotd-cache /home/*/.firemotd-cache)
+# openHABian con OpenHAB 2 monta le cartelle sotto /srv/openhab2-* con righe bind in
+# /etc/fstab: lasciate li', al riavvio systemd ricrea le cartelle vuote (Redmine #1126).
+# Solo le righe che partono da una cartella del nativo
+OH_FSTAB='^[[:space:]]*/(etc|usr/share|var/lib|var/log)/openhab2?(/[^[:space:]]*)?[[:space:]]+/srv/openhab[^[:space:]]*[[:space:]]'
 OHB_PATHS=(/opt/openhabian /usr/local/bin/openhabian-config /etc/openhabian.conf* /opt/openHABian-install-*)
 # copia dell'init di raspi-config: all'avvio mette il governor della CPU a ondemand
 OHB_INIT=/etc/init.d/openhabian-config
@@ -294,7 +298,8 @@ nat_left() {
   [[ -e "$OHB_INIT" ]] && echo "$OHB_INIT$(init_on && echo ", attivo all'avvio")"
   ohb_logins | sed 's/$/ (banner di openHABian al login)/'
   ls -d /etc/systemd/system/srv-openhab* 2>/dev/null
-  mount | grep -q ' /srv/openhab' && echo "mount /srv/openhab-* attivi"
+  mount | grep -q ' /srv/openhab' && echo "mount /srv/openhab* attivi"
+  grep -qsE "$OH_FSTAB" /etc/fstab && echo "righe di /etc/fstab per /srv/openhab*"
   for p in $(apt_sources); do grep -qE "^[^#]*($OH_REPO)" "$p" && echo "repository apt di OpenHAB in $p"; done
   return 0
 }
@@ -323,6 +328,10 @@ if $NATIVO; then
         echo "ERRORE: un container monta $p, il nativo non si tocca"; NATIVO=false
       fi
     done
+    # /srv/openhab* montata da fstab e' la stessa cartella del nativo, con un altro nome
+    if grep -qE '^/srv/openhab' <<<"$msrc" && grep -qsE "$OH_FSTAB" /etc/fstab; then
+      echo "ERRORE: un container monta una cartella /srv/openhab*, il nativo non si tocca"; NATIVO=false
+    fi
   fi
 fi
 if $NATIVO; then
@@ -353,7 +362,12 @@ if $NATIVO; then
       systemctl stop "${f##*/}" 2>/dev/null || true; systemctl disable "${f##*/}" 2>/dev/null || true
       rm -f "$f"
     done
-    rmdir /srv/openhab-addons /srv/openhab-conf /srv/openhab-sys /srv/openhab-userdata 2>/dev/null || true
+    if grep -qsE "$OH_FSTAB" /etc/fstab; then
+      for f in $(grep -E "$OH_FSTAB" /etc/fstab | awk '{print $2}'); do umount "$f" 2>/dev/null || true; done
+      cp -a /etc/fstab /root/fstab.prima-della-pulizia && sed -i -E "\\#$OH_FSTAB#d" /etc/fstab \
+        && echo "OpenHAB nativo: righe di /srv/openhab* tolte da /etc/fstab (copia in /root/fstab.prima-della-pulizia)"
+    fi
+    rmdir /srv/openhab-addons /srv/openhab-conf /srv/openhab-sys /srv/openhab-userdata /srv/openhab2-* 2>/dev/null || true
     for p in "${OH_PATHS[@]}"; do rm -rf "$p"; done
     find /etc/systemd/system -xtype l \( -name 'openhab*.service' -o -name habapp.service -o -name frontail.service \
       -o -name 'srv-openhab*.mount' \) -delete 2>/dev/null
