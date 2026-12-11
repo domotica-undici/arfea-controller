@@ -1536,8 +1536,8 @@ annulla la durata (prima un termostato spento si riaccendeva alla scadenza), e u
 di HABApp riprende il conto da dove era (prima restava in MAN per sempre).
 
 **Widget del termostato.** Non lo importa il controller: si incolla a mano dove non c'è.
-I file sono `develop/widget_termostato.yaml` (un termostato) e
-`develop/widget_impiantiTecnici.yaml` (stagione, antigelo, isteresi, finestre).
+I file sono `widgets/widget_termostato.yaml` (un termostato) e
+`widgets/widget_impiantiTecnici.yaml` (stagione, antigelo, isteresi, finestre).
 1. Nella Main UI, da amministratore: *Strumenti per sviluppatori → Widget* (*Developer
    Tools → Widgets*) e il pulsante **+** in basso a destra. Se il widget c'è già, lo si apre.
 2. Nel riquadro di sinistra si seleziona tutto (Ctrl+A), si incolla il file intero e si
@@ -1699,7 +1699,7 @@ Trigger da OpenHAB:
 | `arfea_controller.js` | `conf/automation/js/arfea_controller.js` | Comunicazione col controller |
 | `linphone_call.sh` | `conf/scripts/linphone_call.sh` | Chiamata emergenza (TTS + SIP) |
 | `widget_arfea_controller.yaml` | Widget (import da UI) | Pannello amministrazione |
-| `develop/widget_termostato.yaml` | Widget (si incolla a mano, §6.4) | Termostato: stato, programma, manuale a tempo |
+| `widgets/widget_termostato.yaml` | Widget (si incolla a mano, §6.4) | Termostato: stato, programma, manuale a tempo |
 | `html/semantic/<tag>.svg` | `conf/html/semantic/` (URL `/static/semantic/<tag>.svg`) | Sfondi delle card della Home, uno per tag semantico |
 
 **Sfondi delle card della Home (dal controller 1.8.7).** La Home della Main UI
