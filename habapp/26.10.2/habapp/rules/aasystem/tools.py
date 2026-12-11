@@ -25,9 +25,9 @@ class Tools(HABApp.Rule):
 
     #cancel the job
     def cancelTimer(self, name):
-        if name in self.timers:
-            self.timers[name].cancel()
-            self.timers.pop(name)
+        timer = self.timers.pop(name, None)
+        if timer is not None:
+            timer.cancel()
 
     #Stops the countdown so it can be started again with a call to reset
     def pauseTimer(self, name):

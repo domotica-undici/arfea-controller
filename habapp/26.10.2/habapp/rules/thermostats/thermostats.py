@@ -126,7 +126,16 @@ class ThermoPlant(HABApp.Rule):
     '''
     def run_every_minute(self):
         for th in self.thermostats:
-            th.runThermostat()
+            try:
+                th.runThermostat()
+            except Exception:
+                #un termostato in errore non deve fermare gli altri e i generatori (Redmine #1099).
+                #Non chiama piu': con l'errore a ogni giro la caldaia resterebbe com'era, anche accesa
+                log.exception(f'{th.name}: ciclo del termostato non riuscito')
+                th._callHeatGenerator = False
+                th._callCoolGenerator = False
+                continue
+
             #now my thermostat is in right internalMode and internalState, so actuate
             log.debug("I'm on thermostat: {} with internalManagement {}, internalMode {}, internalState: {}".format(th.name, th.internalManagement, th.internalMode, th.internalState))
 
@@ -148,15 +157,6 @@ class ThermoPlant(HABApp.Rule):
         #at least one thermostat is calling -> start generator
         for th in self.thermostats:
             log.debug(f'Run generators. TH: {th.name}')
-            
-            if 'internalState' in th.__dict__ and th.internalState == self.states.internalStates()["ANTIFREEZE"]:
-                runHeat = True
-
-                if 'heatPumps' in self.__dict__:
-                    for pump in self.heatPumps:
-                        pump['status'] = 'ON'
-
-                break
 
             if '_callHeatGenerator' in th.__dict__:
                 runHeat = (runHeat or th._callHeatGenerator) and self.commons.season.lower() == "w"

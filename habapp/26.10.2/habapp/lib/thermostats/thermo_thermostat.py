@@ -10,6 +10,7 @@ log = logging.getLogger('HABApp')
 import HABApp
 from HABApp.core.events import ValueChangeEventFilter,  ValueUpdateEventFilter
 import json
+import math
 import datetime
 from system.utils import Utils
 from thermostats.utils import States, THUtils
@@ -64,6 +65,9 @@ class Thermostat(HABApp.Rule):
             "internal" variables are used from OH to adapt any thermostat type to a common working situation. 
             by using "internal" items the use can work in OH with alway the same interface, despite the brand and model of thermostat used
         """
+
+        #prima degli item qui sotto: un loro evento puo' gia' chiedere l'override (clear_override)
+        self._override = 0.0
 
         #internalManagement = is for OH and means how the user wants to run this tehermostat (OFF, MAN, AUTO)
         self._internalManagement = float(self.utils.bindItem(
@@ -132,6 +136,13 @@ class Thermostat(HABApp.Rule):
         self._override = float(self.utils.bindItem(f'{str(self.name)}_override', 
                                     self.override_changed, 
                                     ValueChangeEventFilter(),  0.0))
+        self._resume_override()
+
+        #True = la temperatura manca gia' dal giro prima: nel log si scrive una volta sola
+        self._temperatureMissing = False
+
+        #fasce sbagliate gia' scritte nel log
+        self._badSlots = set()
 
         self.get_sensors()
 
@@ -197,15 +208,18 @@ class Thermostat(HABApp.Rule):
 
 #Run common actions and updates thermostat whith current values
     def runThermostat(self):
-        #with no temperature skip to next thermostat
         if 'device' in dir(self):
-            
-            if self.device.ts.temperature == None:
-                log.debug("Skipping cycle on thermostat: {} because temperature null".format(self.name))
-                return
-            
+
+            hasTemperature = self.device.ts.temperature != None
+            if hasTemperature == self._temperatureMissing:
+                self._temperatureMissing = not hasTemperature
+                if hasTemperature:
+                    log.info(f'{self.name}: la temperatura e\' tornata')
+                else:
+                    log.warning(f'{self.name}: temperatura mancante o non valida, la zona resta ferma finche\' non arriva')
+
             #with no humidity value skip DewPoint calculation
-            if 'relhumidity' in dir(self.device) != None:
+            if hasTemperature and 'relhumidity' in dir(self.device):
                 self.calculateDewPoint()
 
             #if there is an override, get the remaining time
@@ -216,7 +230,12 @@ class Thermostat(HABApp.Rule):
             if self.internalManagement == self.states.internalManagements()["OFF"]:
                 self.internalMode = self.states.internalModes()["OFF"]
                 self.internalState = self.states.internalStates()["OFF"]
+                #spento durante l'antigelo: alla riaccensione, magari in estate, non si torna in HEAT
+                self._oldInternalMode = None
+                self._oldInternalState = None
                 self.run_hysteresis()
+            elif not hasTemperature:
+                self.run_without_temperature()
             else:
                 self.checkAntiFreeze()
 
@@ -229,7 +248,20 @@ class Thermostat(HABApp.Rule):
                     self.run_hysteresis()
 
             self.set_actuators()
-        
+
+    """
+        Senza una temperatura valida (item NULL, sensore che legge 0) la zona non si puo' regolare:
+        non chiama il generatore e chiude valvole e fancoil. Non e' antigelo: con un sensore
+        guasto la caldaia resterebbe accesa per sempre (Redmine #979).
+        Le testine dei radiatori non si toccano: si regolano da sole (vedi set_radiators)
+    """
+    def run_without_temperature(self):
+        self._exit_antiFreeze()
+        self._callHeatGenerator = False
+        self._callCoolGenerator = False
+        if self.internalState != self.states.internalStates()["WINDOWSTOP"]:
+            self.internalState = self.states.internalStates()["OFF"]
+
 #Check if temperature is over or below anti freeeze
     def checkAntiFreeze(self):
         antiFreezeTemp = float(self.commons.antiFreezeTemp)
@@ -245,12 +277,16 @@ class Thermostat(HABApp.Rule):
             self.internalState = self.states.internalStates()["ANTIFREEZE"]
         else:
             log.debug("AntiFreeze check passed for thermostat {}".format(self.name))
-            if self._oldInternalMode != None:
-                self.internalMode = self._oldInternalMode
-                self._oldInternalMode = None
-            if self._oldInternalState != None:
-                self.internalState = self._oldInternalState
-                self._oldInternalState = None
+            self._exit_antiFreeze()
+
+    #Rimette modo e stato di prima dell'antigelo, se la zona c'era
+    def _exit_antiFreeze(self):
+        if self._oldInternalMode != None:
+            self.internalMode = self._oldInternalMode
+            self._oldInternalMode = None
+        if self._oldInternalState != None:
+            self.internalState = self._oldInternalState
+            self._oldInternalState = None
 
 #Stop and start thermostat on windows status
     def start_stop_on_window_change(self, new_value):
@@ -303,8 +339,12 @@ class Thermostat(HABApp.Rule):
             self._callCoolGenerator = False
             return
 
-        #stay in ANTIFREEZE if any
+        #stay in ANTIFREEZE if any: la zona ha la valvola aperta e chiama la caldaia. Prima la
+        #chiamata la faceva solo runGenerators, con un controllo che non riusciva mai: se la zona
+        #non stava gia' chiamando, la caldaia restava spenta (Redmine #979)
         if self.internalState == self.states.internalStates()["ANTIFREEZE"]:
+            self._callHeatGenerator = True
+            self._callCoolGenerator = False
             return
 
         #if temperature is between the range, do not change status
@@ -345,33 +385,58 @@ class Thermostat(HABApp.Rule):
         # weekday 0 = Monday
         if len(schedule) > 0:
             weekday = datetime.datetime.today().weekday()
-            todayTimeset = schedule[weekday]['timeSet']
-            newSetpoint = None
-            slotNr = len(todayTimeset)
-            if slotNr > 0:
-                for i in range(0, slotNr):
-                    todConfig = todayTimeset[i]
-                    h = int(todConfig['start'].split(':')[0])
-                    m = int(todConfig['start'].split(':')[1])
-
+            todaySlots = self.get_slots(schedule, weekday)
+            if len(todaySlots) > 0:
+                now = datetime.datetime.now().time()
+                newSetpoint = None
+                for start, tset in todaySlots:
                     #newSetpoint will be populated only if now is after the start of my timeSlot
-                    if datetime.datetime.now().time() >= datetime.time(h, m):
-                        newSetpoint = float(todConfig['tset'])
+                    if now >= start:
+                        newSetpoint = tset
 
                 if newSetpoint == None:
                     #means that now is before the first timeSlot of today. i need to retrieve the setpoint from the last timeSlot of yesterday
-                    yesterday = weekday-1
-                    #if weekday = 0 then yesterday = -1
-                    if yesterday == -1:
-                        yesterday = 6 #sunday
-
-                    yesterdayTimeset = schedule[yesterday]['timeSet']
-                    slotNr = len(yesterdayTimeset)
-                    if slotNr > 0:
-                        newSetpoint = float(yesterdayTimeset[slotNr-1]['tset'])
+                    #if weekday = 0 then yesterday = 6 (sunday)
+                    yesterdaySlots = self.get_slots(schedule, (weekday - 1) % 7)
+                    if len(yesterdaySlots) > 0:
+                        newSetpoint = yesterdaySlots[-1][1]
 
                 if newSetpoint != None:
                     self.device.sp.updateOHsetpoint(newSetpoint, "OH")
+
+    #Fasce valide di un giorno, [(ora di inizio, temperatura)] dalla mattina alla sera.
+    #Una fascia con l'orario sbagliato (25:00, 24:00) si salta: prima fermava la regolazione
+    #di tutti i termostati e i generatori (Redmine #1099)
+    def get_slots(self, schedule, weekday):
+        slots = []
+        for slot in schedule[weekday]['timeSet']:
+            start = self.parse_time(slot.get('start'))
+            tset = self.parse_tset(slot.get('tset'))
+            if start == None or tset == None:
+                #a ogni minuto si ripassa di qui: nel log una volta sola
+                if str(slot) not in self._badSlots:
+                    self._badSlots.add(str(slot))
+                    log.warning(f'{self.name}: fascia non valida nel programma, la salto: {slot}')
+                continue
+            slots.append((start, tset))
+
+        return sorted(slots)
+
+    #'7:30' e '7.30' -> time(7, 30). None se non e' un'ora fra 00:00 e 23:59
+    def parse_time(self, value):
+        try:
+            h, m = str(value).strip().replace('.', ':').split(':')
+            return datetime.time(int(h), int(m))
+        except ValueError:
+            return None
+
+    #'20.5' e '20,5' -> 20.5. None se non e' un numero
+    def parse_tset(self, value):
+        try:
+            tset = float(str(value).strip().replace(',', '.'))
+        except ValueError:
+            return None
+        return tset if math.isfinite(tset) else None
 
 #internalManagement
     @property
@@ -384,6 +449,10 @@ class Thermostat(HABApp.Rule):
         old_value = self.internalManagement
         if old_value != new_value:
             self._internalManagement = new_value
+            #la durata del manuale vale solo in manuale: se no alla scadenza il termostato spento
+            #si riaccendeva da solo (Redmine #1101)
+            if new_value != self.states.internalManagements()["MANUAL"]:
+                self.clear_override()
             self.set_mode()
             #send callback to main class to instantly run every_minute cycle
             self._notify_observers("internalManagement", old_value, new_value)
@@ -530,20 +599,56 @@ class Thermostat(HABApp.Rule):
     @override.setter
     def override(self, new_value):
         try:
+            self._override = float(new_value)
             if new_value > 0:
-                endTime =  float(new_value) * 3600
-                self.tools.createTimer(f'{str(self.name)}_override', endTime, self.restore_after_override)
-                #start countDown
-                self.tools.startCountdown(f'{str(self.name)}_override')
-                overrideExpire = self.tools.getRemainingTimer(f'{str(self.name)}_override')
+                self.start_override(float(new_value) * 3600)
             else:
                 self.tools.cancelTimer(f'{str(self.name)}_override')
-                overrideExpire = "0"
-
-            self.utils.sendUpdateToItem(f'{self.name}_overrideExpire', overrideExpire)
+                self.utils.sendUpdateToItem(f'{self.name}_overrideExpire', "0")
 
         except ValueError as e:
             self.utils.sendCommandToItem(f'{str(self.name)}_override', 0)
+
+    #Fa partire il conto alla rovescia del manuale a tempo
+    def start_override(self, seconds):
+        self.tools.createTimer(f'{str(self.name)}_override', seconds, self.restore_after_override)
+        #start countDown
+        self.tools.startCountdown(f'{str(self.name)}_override')
+        self.utils.sendUpdateToItem(f'{self.name}_overrideExpire', self.tools.getRemainingTimer(f'{str(self.name)}_override'))
+
+    #Annulla il manuale a tempo, se c'e'
+    def clear_override(self):
+        self.tools.cancelTimer(f'{str(self.name)}_override')
+        if self.override > 0:
+            self._override = 0.0
+            self.utils.sendCommandToItem(f'{str(self.name)}_override', 0)
+            self.utils.sendUpdateToItem(f'{str(self.name)}_overrideExpire', "0")
+
+    """
+        Il conto alla rovescia sta in memoria: riavviato HABApp si perdeva, e il termostato
+        restava in manuale per sempre (Redmine #1101). Riparte dal tempo che mancava, scritto
+        ogni minuto in overrideExpire come HH:MM; se non si legge, dalla durata intera
+    """
+    def _resume_override(self):
+        if self.override <= 0:
+            return
+
+        if self.internalManagement != self.states.internalManagements()["MANUAL"]:
+            self.clear_override()
+            return
+
+        seconds = self.override * 3600
+        itemName = f'{str(self.name)}_overrideExpire'
+        if self.openhab.item_exists(itemName):
+            try:
+                h, m = str(self.openhab.get_item(itemName).state).split(':')
+                #il minuto in corso era gia' cominciato
+                seconds = min(seconds, int(h) * 3600 + int(m) * 60 + 60)
+            except ValueError:
+                pass
+
+        log.info(f'{self.name}: riprendo il manuale a tempo, mancano {int(seconds / 60)} minuti')
+        self.start_override(seconds)
 
     def _legacy_override(self):
         """Il codice ARFEA vecchio salvava l'override come JSON in un item String
@@ -574,8 +679,10 @@ class Thermostat(HABApp.Rule):
         except Exception as e:
             log.error(f'{itemName}: conversione non riuscita ({e}), va corretto a mano')
 
+    #Scaduta la durata, dal manuale si torna al programma. Un termostato spento resta spento
     def restore_after_override(self):
-        self.utils.sendCommandToItem(f'{str(self.name)}_internalManagement', self.states.internalManagements()["AUTO"])
+        if self.internalManagement == self.states.internalManagements()["MANUAL"]:
+            self.utils.sendCommandToItem(f'{str(self.name)}_internalManagement', self.states.internalManagements()["AUTO"])
         self.utils.sendCommandToItem(f'{str(self.name)}_override', 0)
         self.utils.sendUpdateToItem(f'{str(self.name)}_overrideExpire', "0")
 
@@ -911,6 +1018,9 @@ class Thermostat(HABApp.Rule):
         #pass to generic radiator class, mode and setpoint
         if self.internalMode == 0.0:
             self.radiators.set_mode(self.internalMode)
+        elif self.device.ts.temperature == None:
+            #manca la temperatura della zona: le testine si regolano col loro sensore, si lasciano come sono
+            return
         else:
             if self.internalState == self.states.internalStates()["OFF"]:
                 self.radiators.set_mode(self.states.internalModes()["OFF"])
@@ -927,59 +1037,67 @@ class Thermostat(HABApp.Rule):
             self.radiators.set_setpoint(self.device.sp.setpoint)
 
     '''
-    This function is used by user interface widget "widget_termostato" to update a thermostat schedule
+    Programma settimanale: comandi di "widget_termostato" in thermoSetupTemp
+        add;<termostato>;<W|S>;<giorni, 0 = lunedi'>;<temperatura>;<ora>
+        del;<termostato>;<w|s>;<posizione della fascia>;<giorno>[;<ora della fascia>]
     '''
     def thermoSetupTemp_updated(self, event):
         log.debug(f'thermoSetupTemp_updated: {event.name} + {event.value}')
 
-        if str(event.value) != '' and not 'undefined' in str(event.value):
-            parameters = str(event.value).split(';')
-            myFunction = parameters[0]
-            thermostat = parameters[1]
-            selectedSeason = str(parameters[2]).lower()
+        command = str(event.value)
+        if event.value == None or command == '' or 'undefined' in command:
+            return
 
-            schedule = json.loads(self.openhab.get_item(f'{thermostat}_{selectedSeason.lower()}Schedule').state)
-            log.debug(f'schedule: {schedule}')
+        parameters = command.split(';')
+        #ogni termostato ascolta thermoSetupTemp: il comando lo esegue solo il suo. Prima lo
+        #eseguivano tutti, e una cancellazione poteva togliere due fasce (Redmine #1100)
+        if len(parameters) < 2 or parameters[1] != self.name:
+            return
 
-            if myFunction == 'add':
-                selectedDays = list(parameters[3])
-                setPoint = parameters[4]
-                startTime = parameters[5]
+        try:
+            itemName = f'{self.name}_{parameters[2].lower()}Schedule'
+            schedule = json.loads(self.openhab.get_item(itemName).state)
+            if len(schedule) < 7:
+                schedule = [{"day": day, "timeSet": []} for day in range(7)]
 
-                if len(schedule) > 0:
-                    startTimeH = int(startTime.split(':')[0])
-                    startTimeM = int(startTime.split(':')[1])
-                    slotPosition = 0
-                    newSlot = {"start": startTime, "tset": float(setPoint)}
-                    for day in selectedDays:
-                        day = int(day)
-                        todayTimeset = schedule[day]['timeSet']
-                        slotNr = len(todayTimeset)
-                        for i in range(0, slotNr):
-                            todConfig = todayTimeset[i]
-                            h = int(todConfig['start'].split(':')[0])
-                            m = int(todConfig['start'].split(':')[1])
+            if parameters[0] == 'add':
+                changed = self.add_slot(schedule, parameters[3], parameters[4], parameters[5])
+            elif parameters[0] == 'del':
+                changed = self.del_slot(schedule, int(parameters[4]), int(parameters[3]), parameters[5] if len(parameters) > 5 else None)
+            else:
+                changed = False
 
-                            #slotPosition will be incremented only if startTimeH,startTimeM is after the start of an already existing timeSlot
-                            if datetime.time(startTimeH, startTimeM) == datetime.time(h, m):
-                                return
-                            
-                            if datetime.time(startTimeH, startTimeM) > datetime.time(h, m):
-                                slotPosition = i+1
-                            
-                            #no h,m found means this slot is before the first timeSlot of today.
-                            #so slotPosition wil still be 0
+            if changed:
+                self.openhab.post_update(itemName, json.dumps(schedule))
 
-                        todayTimeset.insert(slotPosition, newSlot)
+        except (ValueError, IndexError, TypeError, KeyError) as e:
+            log.error(f'{self.name}: comando del programma non riuscito ({command}): {e}')
 
-            
-            if myFunction == 'del':
-                slot = int(parameters[3])
-                day = int(parameters[4])
-                todayTimeset = schedule[day]['timeSet']
-                if len(schedule) > 0:
-                    schedule[day]['timeSet'].pop(slot)
+    #Aggiunge una fascia nei giorni scelti, in ordine di orario (Redmine #1100). Se quel giorno
+    #ce n'e' gia' una alla stessa ora, ne cambia la temperatura
+    def add_slot(self, schedule, days, tset, start):
+        startTime = self.parse_time(start)
+        setpoint = self.parse_tset(tset)
+        if startTime == None or setpoint == None:
+            log.warning(f'{self.name}: fascia non aggiunta, orario o temperatura sbagliati: {start}, {tset}')
+            return False
 
-            #add or remove, now my schedule is ok, so update item
-            schedule = json.dumps(schedule)
-            self.openhab.post_update(f'{thermostat}_{selectedSeason.lower()}Schedule', schedule)
+        for day in days:
+            timeSet = [slot for slot in schedule[int(day)]['timeSet'] if self.parse_time(slot['start']) != startTime]
+            timeSet.append({"start": startTime.strftime('%H:%M'), "tset": setpoint})
+            #le fasce con l'orario sbagliato di una volta vanno in fondo, da dove si cancellano
+            timeSet.sort(key=lambda slot: self.parse_time(slot['start']) or datetime.time.max)
+            schedule[int(day)]['timeSet'] = timeSet
+
+        return len(days) > 0
+
+    #Toglie una fascia. Se il widget manda anche l'orario deve combaciare: con la lista cambiata
+    #nel frattempo la posizione sarebbe quella di un'altra fascia
+    def del_slot(self, schedule, day, position, start):
+        timeSet = schedule[day]['timeSet']
+        if start != None and (position >= len(timeSet) or timeSet[position]['start'] != start):
+            log.warning(f'{self.name}: fascia delle {start} non trovata, non cancello niente')
+            return False
+
+        timeSet.pop(position)
+        return True

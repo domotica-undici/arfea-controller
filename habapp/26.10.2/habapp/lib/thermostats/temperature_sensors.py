@@ -44,27 +44,42 @@ class TemperatureSensor(HABApp.Rule):
 
         self._itemName = itemName
 
-        self._temperature = float(self.utils.bindItem(
+        #senza valore di default: un item NULL deve restare NULL, non diventare 0 (Redmine #979)
+        self._temperature = self.valid_temperature(self.utils.bindItem(
                             itemName, 
                             self.temperature_changed, 
-                            ValueChangeEventFilter(), 0.0))
+                            ValueChangeEventFilter()))
 
     @property
     def get_name(self):
         return str(self._itemName)
         
-#_temperature
+    '''
+    Temperatura in float, None se non si puo' credere a quella del sensore: NULL, UNDEF, lo 0 tondo
+    di un sensore guasto o mai letto, i valori impossibili (-127 e 85 delle sonde 1-Wire).
+    Presi per buoni farebbero partire l'antigelo, cioe' la caldaia (Redmine #979)
+    '''
+    def valid_temperature(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+
+        return value if value != 0.0 and -30.0 <= value <= 60.0 else None
+
+#_temperature. None = non si conosce
     @property
     def temperature(self):
-        return float(self._temperature)
+        return self._temperature
 
     @temperature.setter
     def temperature(self, new_value):        
-        new_value = float(new_value)
-        old_value = self.temperature
-        if old_value != new_value:
-            self._temperature = new_value
+        self._temperature = self.valid_temperature(new_value)
 
     #Triggered by item value change
     def temperature_changed(self, event):
-        self.temperature = float(event.value)
+        #NULL e UNDEF nel corso del funzionamento (item ricaricati, binding riavviato): vale l'ultima letta
+        if event.value is None or str(event.value) in ('NULL', 'UNDEF'):
+            return
+
+        self.temperature = event.value

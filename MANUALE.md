@@ -1503,19 +1503,59 @@ valvola chiusa la stanza non arrivava a setpoint + 0,2, e la caldaia restava acc
 tutte le valvole chiuse. Dal codice 26.10.1 (release 2026.12.01, Redmine #977) le stanze
 arrivano a setpoint + 0,2 prima di chiudere.
 
-Sotto la temperatura antigelo (`antiFreezeTemp`, 6 °C di default, solo in inverno) la
-zona apre la valvola. Fino al codice 26.10.0 una zona rimasta in antigelo per più di un
-minuto non ne usciva più, e la valvola restava aperta per sempre (Redmine #978). Lo
-stesso succede se un sensore resta a 0: all'avvio di HABApp un item di temperatura
-`NULL` diventa 0. L'antigelo **non** accende la caldaia: la accende solo un'altra zona
-che chiama (Redmine #979, da decidere).
+**Antigelo.** Sotto la temperatura antigelo (`antiFreezeTemp`, 6 °C di default, solo in
+inverno) la zona apre la valvola e, dal codice 26.10.2, **accende la caldaia** (Redmine
+#979): prima la accendeva solo un'altra zona che chiamava. Vale in MAN e in AUTO, non con
+il termostato su OFF, e anche con la finestra aperta. Fino al codice 26.10.0 una zona
+rimasta in antigelo per più di un minuto non ne usciva più, e la valvola restava aperta
+per sempre (Redmine #978).
+
+**Zona senza temperatura.** Un sensore guasto non deve accendere la caldaia. Dal codice
+26.10.2 una temperatura che manca (`NULL` all'avvio), lo 0 tondo e i valori impossibili
+(sotto −30 o sopra 60, come il −127 delle sonde 1-Wire) non contano: la zona non chiama
+la caldaia e chiude valvole e fancoil, finché non arriva una temperatura vera. Le testine
+dei radiatori restano come sono, perché si regolano col loro sensore. In `HABApp.log` si
+legge «temperatura mancante o non valida, la zona resta ferma». Prima quella zona
+restava con la valvola aperta: se una stanza non scalda più dopo l'aggiornamento, si
+guarda per primo il suo sensore. Con `NULL` e `UNDEF` arrivati dopo l'avvio vale invece
+l'ultima temperatura letta.
+
+**Programma settimanale.** Le fasce stanno in `<termostato>_wSchedule` (inverno) e
+`<termostato>_sSchedule` (estate), e le scrive il widget con un comando a
+`thermoSetupTemp`: `add;<termostato>;<W|S>;<giorni, 0 = lunedì>;<temperatura>;<ora>` e
+`del;<termostato>;<w|s>;<posizione>;<giorno>;<ora>`. Dal codice 26.10.2: le fasce stanno
+sempre in ordine di orario; una fascia alla stessa ora di un'altra ne cambia la
+temperatura; una cancellazione toglie una fascia sola (Redmine #1100); un orario sbagliato
+(25:00, 24:00) non si aggiunge, e se c'era già si salta con una riga nel log. Prima un
+orario sbagliato fermava la regolazione di tutti i termostati e lasciava la caldaia
+com'era (Redmine #1099).
+
+**Manuale a tempo.** `<termostato>_override` è la durata in ore: alla scadenza il
+termostato passa da MAN ad AUTO. Dal codice 26.10.2 (Redmine #1101) mettere OFF o AUTO
+annulla la durata (prima un termostato spento si riaccendeva alla scadenza), e un riavvio
+di HABApp riprende il conto da dove era (prima restava in MAN per sempre).
+
+**Widget del termostato.** Non lo importa il controller: si incolla a mano dove non c'è.
+I file sono `develop/widget_termostato.yaml` (un termostato) e
+`develop/widget_impiantiTecnici.yaml` (stagione, antigelo, isteresi, finestre).
+1. Nella Main UI, da amministratore: *Strumenti per sviluppatori → Widget* (*Developer
+   Tools → Widgets*) e il pulsante **+** in basso a destra. Se il widget c'è già, lo si apre.
+2. Nel riquadro di sinistra si seleziona tutto (Ctrl+A), si incolla il file intero e si
+   preme *Salva* (Ctrl+S). Il nome del widget (`uid`) è scritto nel file e non si cambia.
+3. In una pagina si aggiunge il widget e si scelgono i parametri: *Thermostat name* (il
+   gruppo del termostato, il `name` di `thermo.yml`), *Title* (il nome da mostrare, se
+   vuoto si ricava da quello), e cosa sa fare (*heat*, *cool*, *dry*, *fan*, *HR* =
+   umidità). *Temperature sensor* serve solo se l'item non è `<termostato>_temperature`.
+
+Serve la termoregolazione di HABApp, che crea gli item. Una modifica ai due file va
+riportata anche in `skeleton-openhab/userdata/jsondb/uicomponents_ui_widget.json`.
 
 **Motore e codice.** L'immagine HABApp (il motore) e il codice ARFEA hanno versioni
 diverse e si aggiornano anche separati. Il codice deve girare **sul motore di prima e
 su quello nuovo**: il tarball del controller porta a bordo il codice nuovo, e il
 controller lo installa all'avvio anche dove l'immagine è ancora la vecchia, prima che
 qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HABApp
-25.12.0 e 26.10.1. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+25.12.0 e 26.10.1, e così il 26.10.2. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple
@@ -1659,6 +1699,7 @@ Trigger da OpenHAB:
 | `arfea_controller.js` | `conf/automation/js/arfea_controller.js` | Comunicazione col controller |
 | `linphone_call.sh` | `conf/scripts/linphone_call.sh` | Chiamata emergenza (TTS + SIP) |
 | `widget_arfea_controller.yaml` | Widget (import da UI) | Pannello amministrazione |
+| `develop/widget_termostato.yaml` | Widget (si incolla a mano, §6.4) | Termostato: stato, programma, manuale a tempo |
 | `html/semantic/<tag>.svg` | `conf/html/semantic/` (URL `/static/semantic/<tag>.svg`) | Sfondi delle card della Home, uno per tag semantico |
 
 **Sfondi delle card della Home (dal controller 1.8.7).** La Home della Main UI
