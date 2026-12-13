@@ -1648,14 +1648,20 @@ avvia (Redmine #982).
 **«Failed to start EZSP layer with status=HOST_FATAL_ERROR»** vuol dire che il
 chip Zigbee non ha risposto sulla porta: non è un errore della config di
 zigbee2mqtt. Prima di toccarla si guarda che il container abbia la porta giusta
-(*Log* e note nella card Servizi, §7) e che il dongle abbia il firmware da
-coordinatore. Caso visto (Redmine #1130): sul **SONOFF Dongle Max** (Dongle-M) la
-porta USB è quella dell'ESP32 del dongle (da lì esce il suo avvio, e DTR/RTS lo
-riavviano). Con il firmware di dicembre 2026 il chip Zigbee non rispondeva dalla
-USB a nessuna velocità. Il modo di lavoro (*Zigbee Coordinator Mode*) e il
-firmware si vedono e si cambiano dalla console web del dongle, che vuole Ethernet o
-wifi. Via rete si usa `port: tcp://<IP del dongle>:6638`, e in `arfea.yml`
-zigbee2mqtt resta senza `devices`.
+(*Log* e note nella card Servizi, §7) e che il dongle abbia il firmware **Zigbee
+NCP** (da coordinatore). Un firmware doppio Zigbee + Thread (MultiPAN), uno Thread
+(RCP) o uno da router non parlano EZSP: il dongle resta muto a ogni velocità, e
+zigbee2mqtt non li supporta.
+
+Caso visto (Redmine #1130): un **SONOFF Dongle Max** (Dongle-M) è arrivato col
+firmware doppio Zigbee + Thread. Col firmware Zigbee NCP (*Operation Mode* =
+*Zigbee Coordinator Mode*) funziona via USB con la config del template. Il modo e
+il firmware si cambiano dalla console web del dongle, che vuole un cavo di rete o
+il wifi: lo si lascia alimentato dalla USB della centralina e si collega anche al
+router. Sulla sua porta USB c'è anche l'ESP32 del dongle: DTR e RTS lo riavviano,
+quindi non si usano programmi che le muovono. Via rete invece si usa
+`port: tcp://<IP del dongle>:6638`, e in `arfea.yml` zigbee2mqtt resta senza
+`devices`.
 
 **Ogni impianto ha la sua rete Zigbee** (Redmine #387). Senza `network_key`,
 `pan_id` ed `ext_pan_id` in `configuration.yaml` zigbee2mqtt usa i suoi valori
