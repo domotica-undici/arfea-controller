@@ -355,6 +355,17 @@ class ServiceStatus(BaseModel):
     health: HealthState = HealthState.NONE
     image: str
     ports: list[str] = Field(default_factory=list)
+    # Riavvii fatti da Docker per la restart policy (Redmine #1132): se cresce
+    # subito dopo un avvio, il servizio si ferma da solo e riparte in ciclo.
+    restart_count: int = 0
+    started_at: Optional[str] = None
+    exit_code: Optional[int] = None
+    # Porte (lato host) di arfea.yml che oggi non ci sono: il container parte
+    # senza (Redmine #1131).
+    missing_devices: list[str] = Field(default_factory=list)
+    # Porte che ora ci sono ma il container non ha: e' nato mentre mancavano, e
+    # serve un recreate (Redmine #388).
+    devices_to_recreate: list[str] = Field(default_factory=list)
 
 
 class OperationResponse(BaseModel):

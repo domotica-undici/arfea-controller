@@ -118,6 +118,11 @@ class DockerManager:
 
         state = ContainerState.NOT_CREATED
         health = HealthState.NONE
+        restart_count, started_at, exit_code = 0, None, None
+        missing: list[str] = []
+        to_recreate: list[str] = []
+        if svc.devices:
+            present, missing = _split_present_devices(svc.devices)
         # Niente reload(): containers.get() ha appena letto lo stato, e un secondo
         # inspect su un container rimosso nel frattempo (recreate dell'apply)
         # lanciava NotFound e mandava in 500 tutta GET /api/services (Redmine #527)
@@ -125,9 +130,21 @@ class DockerManager:
             raw_state = container.status
             state = _map_container_state(raw_state)
 
-            health_data = container.attrs.get("State", {}).get("Health")
+            st = container.attrs.get("State") or {}
+            health_data = st.get("Health")
             if health_data:
                 health = _map_health_state(health_data.get("Status", ""))
+            restart_count = int(container.attrs.get("RestartCount") or 0)
+            started_at = st.get("StartedAt") or None
+            if raw_state != "running" and st.get("ExitCode") is not None:
+                exit_code = int(st.get("ExitCode"))
+            if svc.devices:
+                # I device si fissano alla creazione: una porta collegata dopo
+                # non entra con un riavvio, serve un recreate (Redmine #388).
+                have = {d.get("PathOnHost") for d in
+                        (container.attrs.get("HostConfig") or {}).get("Devices") or []}
+                to_recreate = [d.split(":", 1)[0] for d in present
+                               if d.split(":", 1)[0] not in have]
 
         return ServiceStatus(
             name=name,
@@ -139,6 +156,11 @@ class DockerManager:
             health=health,
             image=svc.image,
             ports=svc.ports,
+            restart_count=restart_count,
+            started_at=started_at,
+            exit_code=exit_code,
+            missing_devices=missing,
+            devices_to_recreate=to_recreate,
         )
 
     def get_all_statuses(self) -> list[ServiceStatus]:
@@ -199,10 +221,22 @@ class DockerManager:
         self._ensure_default_config(name)
 
         kwargs = self._build_run_kwargs(name, svc)
+        # Le porte assenti si saltano (_build_run_kwargs): il container parte, ma
+        # chi lo ha chiesto deve saperlo, non trovarlo solo nel log del
+        # controller. Su un impianto zigbee2mqtt e' partito senza la chiavetta
+        # (cavo di sola ricarica) ed e' rimasto in riavvio continuo (#1131).
+        missing = _split_present_devices(svc.devices)[1] if svc.devices else []
+        details = None
+        if missing:
+            details = {
+                "missing_devices": missing,
+                "warning": f"'{name}' avviato senza {', '.join(missing)}: la porta non c'è "
+                           "sull'host. Collegala e poi ricrea il servizio.",
+            }
         try:
             self.client.containers.run(**kwargs)
             logger.info("Service '%s' started", name)
-            return OperationResponse(success=True, message=f"'{name}' started")
+            return OperationResponse(success=True, message=f"'{name}' started", details=details)
         except APIError as exc:
             # Fallback: container con stesso nome esiste ma non era stato rilevato
             # (può capitare se il controller è stato riavviato lasciando container orfani).
@@ -229,7 +263,8 @@ class DockerManager:
                         stale.remove(force=True)
                     self.client.containers.run(**kwargs)
                     logger.info("Service '%s' started after cleanup", name)
-                    return OperationResponse(success=True, message=f"'{name}' started (after cleanup)")
+                    return OperationResponse(success=True, message=f"'{name}' started (after cleanup)",
+                                             details=details)
                 except Exception as exc2:
                     logger.error("Cleanup fallito per '%s': %s", name, exc2)
                     return OperationResponse(success=False, message=f"Conflict + cleanup failed: {exc2}")
@@ -386,6 +421,28 @@ class DockerManager:
         except APIError as exc:
             logger.error("Failed to restart '%s': %s", name, exc)
             return OperationResponse(success=False, message=str(exc))
+
+    def recreate(self, name: str) -> OperationResponse:
+        """Ferma, cancella e ricrea il container, sotto il lock del servizio:
+        due recreate insieme (doppio clic, Web UI e script) non si incrociano.
+        Applica le modifiche di arfea.yml e le porte collegate dopo. Senza
+        l'attesa di recreate_service: risponde appena il container e' creato."""
+        with self._svc_lock(name):
+            self._stop_service(name)
+            return self._create_and_start(name)
+
+    def service_logs(self, name: str, lines: int = 80) -> Optional[list[str]]:
+        """Ultime righe del log del container (stdout e stderr), senza i
+        colori del terminale. None se il container non c'e'."""
+        container = self.container_of(name)
+        if container is None:
+            return None
+        try:
+            raw = container.logs(tail=lines, stdout=True, stderr=True, timestamps=False)
+        except APIError as exc:
+            return [f"(log non leggibile: {exc})"]
+        text = _ANSI.sub("", raw.decode("utf-8", errors="replace"))
+        return text.splitlines()[-lines:]
 
     # ------------------------------------------------------------------
     # Aggiornamento immagini (release certificate)
@@ -976,6 +1033,10 @@ def _parse_volumes(volume_list: list[str]) -> dict[str, dict]:
         result[host] = {"bind": container, "mode": mode}
     return result
 
+
+# Colori e movimenti del cursore nei log (zigbee2mqtt, zwave-js-ui): nella Web UI
+# sarebbero solo rumore.
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 # Nomi delle porte seriali USB assegnati dal kernel in ordine di enumerazione: al
 # riavvio due adattatori possono scambiarseli (unstable_device_mappings).

@@ -1330,7 +1330,22 @@ curl -H "X-API-Key: $K" -X POST localhost:8888/api/services/openhab/restart  # r
 curl -H "X-API-Key: $K" -X POST localhost:8888/api/services/openhab/recreate # RICREA (applica arfea.yml)
 curl -H "X-API-Key: $K" -X PUT  localhost:8888/api/services/node-red/enable  # abilita+avvia+dipendenze
 curl -H "X-API-Key: $K" -X PUT  localhost:8888/api/services/node-red/disable # disabilita+ferma
+curl -s -H "X-API-Key: $K" "localhost:8888/api/services/zigbee2mqtt/logs?lines=80"  # ultime righe del log
 ```
+
+`start`, `restart` e `recreate` valgono solo per un servizio **acceso** in
+`arfea.yml` (dal controller 1.9.10, Redmine #1131). Su un servizio spento
+rispondono 409: prima si accende con `enable`, che scrive `arfea.yml` e avvia
+anche le dipendenze (mosquitto per zwave-js-ui e zigbee2mqtt). Fino alla 1.9.9
+`start` su un servizio spento creava un container che il controller non
+considerava suo: la Web UI non lo mostrava, e un zigbee2mqtt partito senza
+chiavetta restava in riavvio continuo senza nessun errore in vista.
+
+Una porta che in `arfea.yml` c'è ma sull'host manca (chiavetta staccata, cavo di
+sola ricarica) si salta: il servizio parte senza. Dalla 1.9.10 la risposta di
+`start` e `recreate` lo dice (`details.missing_devices`). I device si fissano alla
+creazione del container: una porta collegata dopo entra solo con un `recreate`.
+Lo stato del servizio la elenca in `devices_to_recreate` (Redmine #388).
 
 ### 5.3 Comandi `docker` diretti sui container gestiti
 
@@ -1621,9 +1636,26 @@ Nella pagina di onboarding → serial:
 - nome porta = `/dev/zigbee`
 - stack = `ember`
 
+Il template scrive anche `baudrate: 115200` e `rtscts: false` (dal controller
+1.9.10, Redmine #1133). Sono i valori del manuale dei dongle SONOFF con EmberZNet
+(Dongle-E, Dongle Plus MG24, Dongle Max), e gli stessi che zigbee2mqtt usa quando
+mancano: una config esistente senza quelle righe funziona uguale.
+
 Con un adattatore deCONZ (ConBee, RaspBee) serve `serial.baudrate: 38400` in
 `configuration.yaml`: dalla 2.14.3 zigbee2mqtt, senza, parte a 115200 e non si
 avvia (Redmine #982).
+
+**«Failed to start EZSP layer with status=HOST_FATAL_ERROR»** vuol dire che il
+chip Zigbee non ha risposto sulla porta: non è un errore della config di
+zigbee2mqtt. Prima di toccarla si guarda che il container abbia la porta giusta
+(*Log* e note nella card Servizi, §7) e che il dongle abbia il firmware da
+coordinatore. Caso visto (Redmine #1130): sul **SONOFF Dongle Max** (Dongle-M) la
+porta USB è quella dell'ESP32 del dongle (da lì esce il suo avvio, e DTR/RTS lo
+riavviano). Con il firmware di dicembre 2026 il chip Zigbee non rispondeva dalla
+USB a nessuna velocità. Il modo di lavoro (*Zigbee Coordinator Mode*) e il
+firmware si vedono e si cambiano dalla console web del dongle, che vuole Ethernet o
+wifi. Via rete si usa `port: tcp://<IP del dongle>:6638`, e in `arfea.yml`
+zigbee2mqtt resta senza `devices`.
 
 **Ogni impianto ha la sua rete Zigbee** (Redmine #387). Senza `network_key`,
 `pan_id` ed `ext_pan_id` in `configuration.yaml` zigbee2mqtt usa i suoi valori
@@ -1884,7 +1916,7 @@ aperta in arancione.
 
 | Sezione | Cosa c'è |
 |---|---|
-| **Stato** | *Da guardare*: gli avvisi che chiedono attenzione (servizio fermo, aggiornamento disponibile o in corso, scelta in sospeso, backup non riuscito, rete da sistemare, HABApp senza token, porta seriale mappata con un nome che può cambiare al riavvio, rete Zigbee predefinita); un tocco porta alla sezione giusta. Poi servizi con riavvio, dati della centralina e IP, riavvio del sistema operativo. |
+| **Stato** | *Da guardare*: gli avvisi che chiedono attenzione (servizio fermo, aggiornamento disponibile o in corso, scelta in sospeso, backup non riuscito, rete da sistemare, HABApp senza token, porta seriale mappata con un nome che può cambiare al riavvio o che manca, servizio spento col container ancora lì, rete Zigbee predefinita); un tocco porta alla sezione giusta. Poi i servizi, dati della centralina e IP, riavvio del sistema operativo. |
 | **Impianto** | HABApp (funzioni attive), configurazione dell'impianto (`params/*.yml`), porte seriali dei dispositivi, rete Zigbee (con zigbee2mqtt acceso: rete propria o predefinita, rete nuova su richiesta, §6.6), telefono di emergenza. |
 | **Rete** | LAN, wifi, access point di emergenza; installazione di NetworkManager se manca. |
 | **Aggiornamenti** | Versioni dei software (release certificate, con avanzamento e scelta *continua senza backup / ferma*), controller, pacchetto addon offline. |
@@ -1892,6 +1924,23 @@ aperta in arancione.
 
 Un pallino sulla sezione (arancione = da guardare, rosso = problema) segnala dove
 c'è qualcosa in sospeso anche senza aprirla.
+
+**Card Servizi** (dal controller 1.9.10, Redmine #1132). Un tocco su un servizio
+apre le sue azioni:
+
+| Servizio | Azioni |
+|---|---|
+| acceso in `arfea.yml` | *Avvia* (se è fermo), *Riavvia*, *Ricrea*, *Log*, *Spegni* (non per openhab, né per mosquitto acceso solo perché serve a un altro servizio) |
+| spento, ma col container | *Accendi*, *Log*, *Ferma* (toglie il container) |
+| spento, senza container | *Accendi* (in fondo, sotto *Servizi spenti*) |
+
+Dopo *Avvia*, *Riavvia*, *Ricrea* e *Accendi* la pagina guarda il servizio per 20
+secondi. Se si ferma o Docker lo riavvia, lo dice e mostra le ultime righe del log.
+*Log* mostra le ultime 80 righe, senza ssh. Sotto il nome del servizio compaiono
+le cose da sapere: porta non collegata, porta collegata dopo l'avvio (serve
+*Ricrea*), riavvii continui, servizio spento col container ancora lì. Prima della
+1.9.10 la card aveva solo il riavvio, e non mostrava i servizi spenti in
+`arfea.yml` neppure quando il loro container girava.
 
 ### API REST
 Base: `http://<IP>:8888/api` — documentazione interattiva su `http://<IP>:8888/docs`.
@@ -1926,7 +1975,8 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
 |---|---|---|
 | GET | `/api/health` | Healthcheck: l'unica rotta senza chiave, risponde solo `{"status":"ok"}` |
 | GET | `/api/services` · `/api/services/{n}` | Lista / stato servizio |
-| POST | `/api/services/{n}/start` · `/restart` · `/recreate` | Avvia / riavvia / ricrea |
+| POST | `/api/services/{n}/start` · `/restart` · `/recreate` | Avvia / riavvia / ricrea; 409 se il servizio è spento (dal 1.9.10) |
+| GET | `/api/services/{n}/logs?lines=80` | Ultime righe del log del container (massimo 500); solo con la chiave completa |
 | PUT | `/api/services/{n}/enable` · `/disable` | Abilita / disabilita (+dipendenze) |
 | GET | `/api/system/network` · `/api/system/info` | Rete / hostname, uptime, versione |
 | POST | `/api/system/reboot` | Riavvia l'OS |

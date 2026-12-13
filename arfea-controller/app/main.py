@@ -669,7 +669,20 @@ logger = logging.getLogger(__name__)
 #          e Zigbee2MQTT 2.14.4 per le installazioni nuove (#981, #982).
 #          pulizia-post-migrazione.sh: --nativo porta l'utente openhab
 #          dell'host a 9001:9001 (#869; non tocca --dopo-aggiornamento).
-VERSION = "1.9.9"
+#   1.9.10 start, restart e recreate rifiutano un servizio spento in arfea.yml
+#          (409: si accende con /enable). Prima creavano un container che la
+#          Web UI non mostrava, e zigbee2mqtt partito senza chiavetta restava
+#          in riavvio continuo senza un errore in vista (#1131). start e
+#          recreate dicono quali porte mancano sull'host; lo stato del servizio
+#          dice riavvii, porte assenti e porte collegate dopo la creazione del
+#          container, che servono un recreate (#388); un PUT dei device ricrea
+#          anche un container fermo o in riavvio. Web UI, card Servizi: avvia,
+#          riavvia, ricrea, accendi, spegni e ultime righe del log, con 20
+#          secondi di controllo dopo un avvio; si vedono anche i container dei
+#          servizi spenti (#1132). GET /api/services/{n}/logs, solo con la
+#          chiave completa. Template di zigbee2mqtt con baudrate 115200 e
+#          rtscts false scritti (#1133).
+VERSION = "1.9.10"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -1090,27 +1103,56 @@ def get_service(name: str):
         raise HTTPException(404, f"Service '{name}' not found")
 
 
+def _require_switched_on(name: str) -> None:
+    """start, restart e recreate valgono solo per un servizio acceso (#1131).
+
+    Non accendono niente: su un servizio con enabled: false creavano un
+    container che il controller non considera suo. La Web UI non lo mostrava
+    (elenca i servizi accesi o in esecuzione) e zigbee2mqtt, partito senza
+    chiavetta, e' rimasto in riavvio continuo senza che si vedesse nulla. Si
+    accende con PUT /enable, che scrive arfea.yml e avvia anche le dipendenze."""
+    svc = config_manager.config.services.get(name)
+    if svc is None:
+        raise HTTPException(404, f"Service '{name}' not found")
+    if not (svc.core or config_manager.resolve_effective_enabled().get(name)):
+        raise HTTPException(
+            409,
+            f"'{name}' è spento in arfea.yml: accendilo prima (PUT /api/services/{name}/enable, "
+            "o «Accendi» nella Web UI). start, restart e recreate non accendono un servizio.",
+        )
+
+
 @app.post("/api/services/{name}/start", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
 def start_service(name: str):
-    if name not in config_manager.config.services:
-        raise HTTPException(404, f"Service '{name}' not found")
+    _require_switched_on(name)
     return docker_manager.create_and_start(name)
 
 
 @app.post("/api/services/{name}/restart", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
 def restart_service(name: str):
-    if name not in config_manager.config.services:
-        raise HTTPException(404, f"Service '{name}' not found")
+    _require_switched_on(name)
     return docker_manager.restart_service(name)
 
 
 @app.post("/api/services/{name}/recreate", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
 def recreate_service(name: str):
-    """Stop+remove+create-and-start: applica eventuali modifiche di arfea.yml."""
+    """Stop+remove+create-and-start: applica eventuali modifiche di arfea.yml
+    e le porte collegate dopo la creazione del container."""
+    _require_switched_on(name)
+    return docker_manager.recreate(name)
+
+
+@app.get("/api/services/{name}/logs", dependencies=[Depends(verify_api_key)])
+def get_service_logs(name: str, lines: int = 80):
+    """Ultime righe del log del container (Redmine #1132), per capire dalla
+    Web UI perche' un servizio non parte, senza ssh. Solo con la chiave
+    completa: la chiave di OpenHAB non lo apre."""
     if name not in config_manager.config.services:
         raise HTTPException(404, f"Service '{name}' not found")
-    docker_manager.stop_service(name)
-    return docker_manager.create_and_start(name)
+    out = docker_manager.service_logs(name, max(1, min(lines, 500)))
+    if out is None:
+        raise HTTPException(404, f"'{name}' non ha un container")
+    return {"name": name, "lines": out}
 
 
 @app.get("/api/services/{name}/devices", dependencies=[Depends(verify_api_key)])
@@ -1138,14 +1180,16 @@ def set_service_devices(name: str, body: ServiceDevicesUpdate):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
+    # Si ricrea anche un container fermo o in riavvio continuo: e' il caso
+    # tipico di una porta sbagliata, e prima i device nuovi restavano fuori
+    # finche' non si chiamava /recreate a mano (#1131). Un servizio spento no.
     status = docker_manager.get_service_status(name)
-    if status.state.value == "running":
-        docker_manager.stop_service(name)
-        res = docker_manager.create_and_start(name)
+    if status.state.value != "not_created" and status.effectively_enabled:
+        res = docker_manager.recreate(name)
         return OperationResponse(
             success=res.success,
             message=f"Device salvati ({len(saved)}); '{name}': {res.message}",
-            details={"devices": saved},
+            details={"devices": saved, **(res.details or {})},
         )
     return OperationResponse(
         success=True,

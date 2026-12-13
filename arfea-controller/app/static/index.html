@@ -114,6 +114,22 @@
     .service-row:last-child { border-bottom: none; }
     .service-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
     .service-row > span:last-child { display: flex; align-items: center; gap: 8px; flex: none; }
+    /* Riga di un servizio che si apre sulle sue azioni (Redmine #1132) */
+    .svc-item { border-bottom: 1px solid var(--line); }
+    .svc-item:last-child { border-bottom: none; }
+    .svc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 48px; padding: 6px 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+    .svc-head .service-name { display: block; }
+    .svc-note { display: block; font-size: .78em; font-weight: 400; color: var(--warn); overflow-wrap: anywhere; }
+    .svc-head > span:last-child { display: flex; align-items: center; gap: 8px; flex: none; }
+    .svc-head .chev { color: var(--muted); transition: transform .15s; }
+    .svc-item.open .svc-head .chev { transform: rotate(90deg); }
+    .svc-panel { display: none; padding: 0 0 12px; }
+    .svc-item.open .svc-panel { display: block; }
+    .svc-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .svc-log { max-height: 280px; overflow: auto; margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: #111318; color: #e5e7eb; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .badge-off { background: #9ca3af; }
+    details.svc-off { margin-top: 8px; }
+    details.svc-off > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--muted); font-size: .9em; }
     .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; font-size: .92em; border-bottom: 1px solid var(--line); }
     .info-row:last-child { border-bottom: none; }
     .info-row > span:last-child { text-align: right; overflow-wrap: anywhere; }
@@ -221,7 +237,7 @@
           </div>
           <div class="card">
             <h2>Servizi</h2>
-            <p class="card-sub">Stato dei container. &#x21bb; riavvia il servizio.</p>
+            <p class="card-sub">Stato dei container. Tocca un servizio per avviarlo, riavviarlo, ricrearlo, accenderlo o spegnerlo, o per leggerne il log.</p>
             <div id="servicesList">Caricamento...</div>
           </div>
           <div class="col">
@@ -653,27 +669,202 @@ function resumeReleaseStatus() {
   }).catch(function() {});
 }
 
+// Card «Servizi» (Redmine #1131, #1132). Si vedono i servizi accesi e ogni
+// servizio che ha un container, anche se in arfea.yml è spento: prima un
+// container in riavvio continuo di un servizio spento non compariva da nessuna
+// parte. Gli spenti senza container stanno in fondo, chiusi.
+var svcLast = [];        // ultimo elenco letto
+var svcOpen = null;      // servizio aperto
+var svcOut = {};         // per servizio: HTML dell'esito dell'ultima azione
+var svcBusy = {};        // per servizio: azione in corso
+var svcOffOpen = false;  // elenco degli spenti aperto
+
 function refreshServices() {
   apiGet('/services').then(function(services) {
-    var html = '';
-    var down = [];
-    services.forEach(function(s) {
-      var badgeClass = s.state === 'running' ? 'badge-running' : s.state === 'stopped' || s.state === 'not_created' ? 'badge-stopped' : 'badge-other';
-      var label = s.state === 'not_created' ? 'non attivo' : s.state;
-      var show = s.core || s.enabled || s.effectively_enabled || s.state === 'running';
-      if (!show) return;
-      if (s.state !== 'running') down.push(s.name);
-      html += '<div class="service-row">';
-      html += '<span class="service-name">' + esc(s.name) + '</span>';
-      html += '<span>';
-      html += '<span class="badge ' + badgeClass + '">' + esc(label) + '</span> ';
-      html += '<button class="btn btn-ghost btn-small" title="Riavvia ' + esc(s.name) + '" aria-label="Riavvia ' + esc(s.name) + '" data-svc="' + esc(s.name) + '" onclick="restartService(this.dataset.svc)">&#x21bb;</button>';
-      html += '</span>';
-      html += '</div>';
+    svcLast = services;
+    renderServices();
+  });
+}
+
+function svcIsOn(s) { return s.core || s.effectively_enabled; }
+
+function svcBase(path) { return String(path || '').split('/').pop(); }
+
+function svcNotes(s) {
+  var n = [];
+  if (!svcIsOn(s) && s.state !== 'not_created') n.push('spento in arfea.yml, ma il container c’è');
+  if (!svcIsOn(s)) return n;
+  if (s.state === 'restarting') n.push('si ferma e riparte da solo: guarda il log');
+  (s.missing_devices || []).forEach(function(d) { n.push('porta non collegata: ' + svcBase(d)); });
+  (s.devices_to_recreate || []).forEach(function(d) { n.push('porta collegata dopo l’avvio: ricrea per usarla (' + svcBase(d) + ')'); });
+  if (!s.enabled && s.effectively_enabled && !s.core) n.push('acceso perché serve a un altro servizio');
+  return n;
+}
+
+function svcActions(s) {
+  var a = [];
+  if (svcIsOn(s)) {
+    if (s.state !== 'running' && s.state !== 'restarting') a.push(['start', 'Avvia', 'btn-green']);
+    if (s.state === 'running' || s.state === 'restarting') a.push(['restart', 'Riavvia', 'btn-ghost']);
+    a.push(['recreate', 'Ricrea', 'btn-ghost']);
+  } else {
+    a.push(['enable', 'Accendi', 'btn-green']);
+  }
+  if (s.state !== 'not_created') a.push(['logs', 'Log', 'btn-ghost']);
+  if (!s.core && s.enabled) a.push(['disable', 'Spegni', 'btn-danger-ghost']);
+  else if (!svcIsOn(s) && s.state !== 'not_created') a.push(['disable', 'Ferma', 'btn-danger-ghost']);
+  return a;
+}
+
+function svcDomId(name) { return 'svc-' + String(name).replace(/[^A-Za-z0-9_-]/g, '_'); }
+
+function svcRow(s) {
+  var on = svcIsOn(s);
+  var badgeClass = !on && s.state === 'not_created' ? 'badge-off'
+    : s.state === 'running' ? 'badge-running'
+    : s.state === 'stopped' || s.state === 'not_created' ? 'badge-stopped' : 'badge-other';
+  var label = !on && s.state === 'not_created' ? 'spento' : s.state === 'not_created' ? 'non attivo' : s.state;
+  var notes = svcNotes(s);
+  var busy = !!svcBusy[s.name];
+  var id = svcDomId(s.name);
+  var html = '<div class="svc-item' + (svcOpen === s.name ? ' open' : '') + '" id="' + id + '">';
+  html += '<button class="svc-head" aria-expanded="' + (svcOpen === s.name) + '" data-svc="' + esc(s.name) + '" onclick="toggleService(this.dataset.svc)">';
+  html += '<span><span class="service-name">' + esc(s.name) + '</span>';
+  notes.forEach(function(t) { html += '<span class="svc-note">' + esc(t) + '</span>'; });
+  html += '</span><span><span class="badge ' + badgeClass + '">' + esc(label) + '</span><span class="chev">&rsaquo;</span></span>';
+  html += '</button><div class="svc-panel"><div class="svc-actions">';
+  svcActions(s).forEach(function(a) {
+    html += '<button class="btn btn-small ' + a[2] + '"' + (busy ? ' disabled' : '') + ' data-svc="' + esc(s.name) + '" data-act="' + a[0] +
+      '" onclick="serviceAction(this.dataset.svc, this.dataset.act)">' + a[1] + '</button>';
+  });
+  html += '</div><div id="' + id + '-out">' + (svcOut[s.name] || '') + '</div></div></div>';
+  return html;
+}
+
+function renderServices() {
+  var shown = [], off = [], down = [], devs = [], stale = [];
+  svcLast.forEach(function(s) {
+    if (svcIsOn(s) || s.enabled || s.state !== 'not_created') shown.push(s); else off.push(s);
+    if (svcIsOn(s) && s.state !== 'running') down.push(s.name);
+    if (!svcIsOn(s) && s.state !== 'not_created') stale.push(s.name);
+    if (svcIsOn(s) && ((s.missing_devices || []).length || (s.devices_to_recreate || []).length)) devs.push(s.name);
+  });
+  var html = shown.map(svcRow).join('');
+  if (off.length) {
+    var openOff = off.some(function(s) { return s.name === svcOpen; });
+    html += '<details class="svc-off"' + (openOff || svcOffOpen ? ' open' : '') + ' ontoggle="svcOffOpen = this.open">' +
+      '<summary>Servizi spenti (' + off.length + ')</summary>' +
+      off.map(svcRow).join('') + '</details>';
+  }
+  document.getElementById('servicesList').innerHTML = html;
+  setAlert('services', down.length ? 'err' : null,
+    'Servizi non in esecuzione: <b>' + esc(down.join(', ')) + '</b>', 'stato');
+  setAlert('svcdev', devs.length ? 'warn' : null,
+    'Porte seriali da controllare: <b>' + esc(devs.join(', ')) + '</b>', 'stato');
+  setAlert('svcstale', stale.length ? 'warn' : null,
+    'Spenti in arfea.yml ma col container: <b>' + esc(stale.join(', ')) + '</b>', 'stato');
+}
+
+function toggleService(name) {
+  svcOpen = svcOpen === name ? null : name;
+  renderServices();
+}
+
+function svcSetOut(name, html) {
+  svcOut[name] = html;
+  var el = document.getElementById(svcDomId(name) + '-out');
+  if (!el) return;
+  el.innerHTML = html;
+  var pre = el.querySelector('.svc-log');
+  if (pre) pre.scrollTop = pre.scrollHeight;  // le righe nuove sono in fondo
+}
+
+function svcStatusBar(cls, text) { return '<div class="status-bar ' + cls + '">' + text + '</div>'; }
+
+function svcLogHtml(lines) {
+  return '<pre class="svc-log">' + esc((lines || []).join('\n') || '(log vuoto)') + '</pre>';
+}
+
+var SVC_CONFIRM = {
+  recreate: 'Ricreare «%s»? Il container viene fermato, cancellato e creato di nuovo con la configurazione di arfea.yml.',
+  disable: 'Spegnere «%s»? Si ferma, il container viene cancellato e in arfea.yml resta spento.',
+  enable: 'Accendere «%s»? Viene segnato acceso in arfea.yml e avviato, con i servizi che gli servono.'
+};
+
+function serviceAction(name, act) {
+  if (act === 'logs') return showServiceLog(name);
+  var s = svcLast.filter(function(x) { return x.name === name; })[0] || {};
+  var q = SVC_CONFIRM[act] || (s.core ? 'Riavviare «%s»? L’impianto resta senza OpenHAB per qualche minuto.' : null);
+  if (q && !confirm(q.replace('%s', name))) return;
+  var call = act === 'enable' ? apiPut('/services/' + encodeURIComponent(name) + '/enable')
+    : act === 'disable' ? apiPut('/services/' + encodeURIComponent(name) + '/disable')
+    : apiPost('/services/' + encodeURIComponent(name) + '/' + act);
+  svcBusy[name] = true;
+  renderServices();
+  svcSetOut(name, svcStatusBar('status-running', '<span class="spinner"></span>In corso...'));
+  call.then(function(r) {
+    var warn = r.details && r.details.warning;
+    var msg = esc(r.message || (r.success ? 'Fatto' : 'Errore')) + (warn ? '<br>' + esc(warn) : '');
+    if (!r.success || act === 'disable') {
+      svcBusy[name] = false;
+      svcSetOut(name, svcStatusBar(r.success ? 'status-completed' : 'status-failed', msg));
+      refreshServices();
+      return;
+    }
+    watchService(name, msg);
+  }).catch(function(e) {
+    svcBusy[name] = false;
+    svcSetOut(name, svcStatusBar('status-failed', 'Errore: ' + esc(e.message)));
+    refreshServices();
+  });
+}
+
+// Dopo un avvio si guarda il servizio per 20 secondi: un container che parte e
+// si ferma subito (porta sbagliata, config rotta) risponde «started» lo stesso.
+// Docker azzera restart_count a ogni avvio chiesto (start, restart, container
+// nuovo): un valore sopra zero vuol dire che si e' gia' fermato e lo ha riavviato.
+function watchService(name, msg) {
+  var t0 = Date.now();
+  var okClass = msg.indexOf('<br>') >= 0 ? 'status-running' : 'status-completed';  // con un avviso: arancione
+  function tick() {
+    apiGet('/services/' + encodeURIComponent(name)).then(function(s) {
+      var crashed = (s.restart_count || 0) > 0 || ['stopped', 'restarting', 'dead'].indexOf(s.state) >= 0;
+      var secs = Math.round((Date.now() - t0) / 1000);
+      if (crashed) {
+        svcBusy[name] = false;
+        apiGet('/services/' + encodeURIComponent(name) + '/logs?lines=40').then(function(r) {
+          svcSetOut(name, svcStatusBar('status-failed', msg + '<br><b>Si è fermato subito dopo l’avvio</b>' +
+            (s.exit_code != null ? ' (codice ' + esc(s.exit_code) + ')' : '') + '. Ultime righe del log:') + svcLogHtml(r.lines));
+        }).catch(function() {
+          svcSetOut(name, svcStatusBar('status-failed', msg + '<br><b>Si è fermato subito dopo l’avvio.</b>'));
+        });
+        refreshServices();
+      } else if (secs >= 20) {
+        svcBusy[name] = false;
+        svcSetOut(name, svcStatusBar(okClass, msg + '<br>In esecuzione da 20 secondi senza fermarsi.'));
+        refreshServices();
+      } else {
+        svcSetOut(name, svcStatusBar('status-running', '<span class="spinner"></span>' + msg + '<br>Controllo che resti acceso... ' + secs + ' s'));
+        setTimeout(tick, 2000);
+      }
+    }).catch(function(e) {
+      svcBusy[name] = false;
+      svcSetOut(name, svcStatusBar('status-failed', msg + '<br>Stato non letto: ' + esc(e.message)));
+      refreshServices();
     });
-    document.getElementById('servicesList').innerHTML = html;
-    setAlert('services', down.length ? 'err' : null,
-      'Servizi non in esecuzione: <b>' + esc(down.join(', ')) + '</b>', 'stato');
+  }
+  setTimeout(tick, 1500);
+}
+
+function showServiceLog(name) {
+  svcSetOut(name, svcStatusBar('status-running', '<span class="spinner"></span>Leggo il log...'));
+  apiFetch('/services/' + encodeURIComponent(name) + '/logs?lines=80').then(function(resp) {
+    return resp.json().catch(function() { return null; }).then(function(body) {
+      if (!resp.ok) throw new Error(apiErrorMessage(resp, body));
+      svcSetOut(name, '<p class="hint">Log di ' + esc(name) + ', ultime righe (al massimo 80).</p>' + svcLogHtml(body.lines));
+    });
+  }).catch(function(e) {
+    svcSetOut(name, svcStatusBar('status-failed', 'Log non letto: ' + esc(e.message)));
   });
 }
 
@@ -1161,12 +1352,6 @@ function refreshSystem() {
 }
 
 // ── Services ──────────────────────────────────────────────
-
-function restartService(name) {
-  apiPost('/services/' + encodeURIComponent(name) + '/restart').then(function(r) {
-    setTimeout(refreshServices, 3000);
-  });
-}
 
 // ── Backup ────────────────────────────────────────────────
 

@@ -14,6 +14,10 @@ mqtt:
 serial:
   port: /dev/zigbee
   adapter: ember
+  # Valori del manuale dei dongle SONOFF con EmberZNet (Dongle-E, Dongle Plus
+  # MG24, Dongle Max), gli stessi che zigbee2mqtt usa se mancano (Redmine #1133).
+  baudrate: 115200
+  rtscts: false
 advanced:
   # Rete Zigbee propria per ogni impianto (Redmine #387): al primo avvio
   # zigbee2mqtt sostituisce GENERATE con valori casuali e li scrive qui.
