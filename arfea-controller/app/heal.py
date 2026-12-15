@@ -587,10 +587,20 @@ def clear_openhab_cache(cfg, docker) -> tuple[bool, str]:
     with docker._svc_lock("openhab"):
         container.stop(timeout=60)
         for name in ("cache", "tmp"):
+            # userdata la scrive OpenHAB (9001) e qui si e' root: un link al posto
+            # di cache o tmp si toglie, mai seguito (rmtree, mkdir e chown lo
+            # attraverserebbero fino a un file dell'host)
             d = userdata / name
-            shutil.rmtree(d, ignore_errors=True)
-            d.mkdir(exist_ok=True)
-            os.chown(d, 9001, 9001)
+            if d.is_symlink() or (d.exists() and not d.is_dir()):
+                d.unlink()
+            elif d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+            try:
+                os.mkdir(d, 0o755)
+            except FileExistsError:
+                pass
+            if not d.is_symlink():
+                os.chown(d, 9001, 9001, follow_symlinks=False)
         container.start()
     record(cfg, "openhab", "avvio senza le feature di OpenHAB: cache e tmp svuotate su "
            "richiesta, OpenHAB riavviato")

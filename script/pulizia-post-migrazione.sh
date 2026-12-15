@@ -524,6 +524,9 @@ nm_clean() {
 OHD=/opt/docker_store/openhab
 RTCFG=$OHD/conf/services/runtime.cfg
 TILE_RE='^[[:space:]]*[A-Za-z0-9_.-]+:frontail-link-[A-Za-z]+[[:space:]]*='
+# conf/services la scrive OpenHAB (9001) e la pulizia gira da root: un runtime.cfg che e'
+# un link non si legge e non si tocca
+rtcfg_ok() { [[ -f $RTCFG && ! -L $RTCFG ]]; }
 tile_saved() {  # "<pid> <proprieta'>" salvate da OpenHAB (file con le righe in CRLF)
   local f pid
   while IFS= read -r f; do
@@ -536,7 +539,7 @@ tile_saved() {  # "<pid> <proprieta'>" salvate da OpenHAB (file con le righe in 
 tile_has() { tile_saved | awk -v p="$1" '$1 == p {f = 1} END {exit !f}'; }
 tile_left() {
   local n=0
-  [[ -f $RTCFG ]] && n=$(grep -cE "$TILE_RE" "$RTCFG")
+  rtcfg_ok && n=$(grep -cE "$TILE_RE" "$RTCFG")
   (( n > 0 )) && echo "$n righe frontail-link in $RTCFG"
   tile_saved | sed "s/^/proprieta' salvata in OpenHAB: /"
   return 0
@@ -548,21 +551,28 @@ karaf() {
   timeout 120 docker exec -i openhab /openhab/runtime/bin/client -p habopen 2>&1 | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g'
 }
 tile_clean() {
-  local n=0 saved pid keys k d tmp out man i cmds
-  [[ -f $RTCFG ]] && n=$(grep -cE "$TILE_RE" "$RTCFG")
+  local n=0 saved pid keys k d out man i cmds
+  rtcfg_ok && n=$(grep -cE "$TILE_RE" "$RTCFG")
   saved=$(tile_saved)
   (( n > 0 )) || [[ -n $saved ]] || return 0
   if (( n > 0 )); then
     echo "riquadro di frontail: $n righe di $RTCFG ($(grep -oE '[A-Za-z0-9_.-]+:frontail-link-[A-Za-z]+' "$RTCFG" | tr '\n' ' ' | sed 's/ $//'))"
     if $APPLY; then
-      d=$(copy_dest runtime.cfg); tmp=${RTCFG%/*}/.runtime.cfg.pulizia
-      if cp -a "$RTCFG" "$d" && grep -vE "$TILE_RE" "$RTCFG" >"$tmp" && chmod --reference="$RTCFG" "$tmp" \
-         && chown 9001:9001 "$tmp" && mv -f "$tmp" "$RTCFG"; then
+      d=$(copy_dest runtime.cfg)
+      # La riscrittura la fa l'utente di OpenHAB nel suo container, non root sull'host:
+      # la cartella e' sua, e un link messo li' da root farebbe scrivere un file dell'host
+      # shellcheck disable=SC2016  # le variabili sono della shell nel container
+      if cp -a "$RTCFG" "$d" && timeout 60 docker exec -i -u 9001:9001 openhab sh -c '
+           f=/openhab/conf/services/runtime.cfg
+           t=$(mktemp "${f%/*}/.runtime.cfg.XXXXXX") || exit 1
+           grep -vE "$1" "$f" >"$t"; [ $? -le 1 ] || { rm -f "$t"; exit 1; }
+           chmod --reference="$f" "$t" 2>/dev/null || chmod 644 "$t"
+           mv -f "$t" "$f"' sh "$TILE_RE" </dev/null; then
         echo "riquadro di frontail: righe tolte da $RTCFG (copia in $d)"
         # OpenHAB rilegge il file: la console dopo, perche' non rimetta le proprieta' tolte
         [[ -n $saved ]] && sleep 10
       else
-        rm -f "$tmp"; echo "ERRORE: $RTCFG non cambiato"
+        echo "ERRORE: $RTCFG non cambiato"
       fi
     fi
   fi

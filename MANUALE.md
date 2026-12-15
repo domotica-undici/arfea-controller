@@ -1630,7 +1630,7 @@ HABApp, che la 25.12 convertiva da sola in memoria: `client_id` nella sezione `m
 HABApp resta in riavvio continuo, e nel log del container si legge «validation errors
 for ApplicationConfig». Dal 1.9.8 il controller lo converte da solo, nel provisioning
 e a ogni avvio (Redmine #828). Tocca solo la sezione `mqtt`, il significato resta
-uguale, e prima fa una copia in `config.yml.bak-<epoca>`. Una forma che non sa
+uguale, e prima fa una copia in `config.yml.bak-<epoca>-<lettere a caso>`. Una forma che non sa
 convertire (per esempio `- ['#', null]`) la lascia com'è e lo scrive nel log: va
 corretta a mano.
 

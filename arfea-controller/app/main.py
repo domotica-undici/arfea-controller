@@ -702,7 +702,10 @@ logger = logging.getLogger(__name__)
 #          che usano il nativo e gli avanzi di frontail, riquadro della UI
 #          compreso, e segnala la posta in coda di exim4 (#846, #608). Il
 #          rilievo di sicurezza-host.sh guarda inode, exim4, dpkg a meta', cron
-#          e frontail (#845).
+#          e frontail (#845). Nelle cartelle che scrivono i container (config.yml
+#          e params di HABApp, cache e tmp di OpenHAB) il controller non segue
+#          piu' i link: un link messo dal container gli faceva scrivere o
+#          cambiare di proprietario un file dell'host (#1148).
 VERSION = "1.9.11"
 
 # -- Globals initialised at startup -----------------------------------------
