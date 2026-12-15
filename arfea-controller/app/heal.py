@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -586,21 +587,27 @@ def clear_openhab_cache(cfg, docker) -> tuple[bool, str]:
     userdata = data / "openhab" / "userdata"
     with docker._svc_lock("openhab"):
         container.stop(timeout=60)
-        for name in ("cache", "tmp"):
-            # userdata la scrive OpenHAB (9001) e qui si e' root: un link al posto
-            # di cache o tmp si toglie, mai seguito (rmtree, mkdir e chown lo
-            # attraverserebbero fino a un file dell'host)
-            d = userdata / name
-            if d.is_symlink() or (d.exists() and not d.is_dir()):
-                d.unlink()
-            elif d.exists():
-                shutil.rmtree(d, ignore_errors=True)
-            try:
-                os.mkdir(d, 0o755)
-            except FileExistsError:
-                pass
-            if not d.is_symlink():
-                os.chown(d, 9001, 9001, follow_symlinks=False)
+        # userdata la scrive OpenHAB (9001) e qui si e' root: tutto relativo alla
+        # cartella aperta (userdata e' un mount del container, non si sostituisce),
+        # e un link al posto di cache o tmp si toglie, mai seguito (Redmine #1148)
+        ufd = os.open(userdata, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for name in ("cache", "tmp"):
+                try:
+                    st = os.stat(name, dir_fd=ufd, follow_symlinks=False)
+                except FileNotFoundError:
+                    st = None
+                if st is not None and stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(name, dir_fd=ufd, ignore_errors=True)
+                elif st is not None:
+                    os.unlink(name, dir_fd=ufd)
+                try:
+                    os.mkdir(name, 0o755, dir_fd=ufd)
+                except FileExistsError:
+                    pass
+                os.chown(name, 9001, 9001, dir_fd=ufd, follow_symlinks=False)
+        finally:
+            os.close(ufd)
         container.start()
     record(cfg, "openhab", "avvio senza le feature di OpenHAB: cache e tmp svuotate su "
            "richiesta, OpenHAB riavviato")

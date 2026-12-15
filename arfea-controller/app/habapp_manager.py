@@ -24,10 +24,10 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import stat
 import tarfile
-import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -248,11 +248,8 @@ class HABAppManager:
         bordo sorgenti nuovi che nessuno ha ancora deployato. Vuota se il marker
         non c'e' (impianto provisionato da un controller precedente): sta a chi
         chiama decidere cosa farne, vedi needs_deploy() e ReleaseManager."""
-        marker = self.config_dir() / _VERSION_MARKER
-        try:
-            return marker.read_text().strip()
-        except OSError:
-            return ""
+        cur = _read_regular(self.config_dir() / _VERSION_MARKER, self._conf())
+        return cur[0].strip() if cur else ""
 
     def needs_deploy(self) -> bool:
         """True se a bordo c'e' codice diverso da quello deployato.
@@ -265,7 +262,13 @@ class HABAppManager:
 
     def config_dir(self) -> Path:
         """openhab/conf/habapp — montata su /habapp/config nel container."""
-        return self._data_path / "openhab" / "conf" / "habapp"
+        return self._conf() / "habapp"
+
+    def _conf(self) -> Path:
+        """openhab/conf: la base fidata per i file di HABApp. Nel container di
+        OpenHAB e' un mount, quindi da li' non si sostituisce; tutto cio' che sta
+        sotto (habapp/ compresa) lo possono cambiare i container."""
+        return self._data_path / "openhab" / "conf"
 
     def params_dir(self) -> Path:
         return self.config_dir() / "params"
@@ -313,12 +316,12 @@ class HABAppManager:
         return found
 
     def _params_has_content(self, function: str) -> bool:
-        pf = self.params_file(function)
-        if not pf.is_file():
+        cur = _read_regular(self.params_file(function), self._conf())
+        if not cur:
             return False
         try:
-            return bool(yaml.safe_load(pf.read_text()))
-        except (yaml.YAMLError, OSError):
+            return bool(yaml.safe_load(cur[0]))
+        except yaml.YAMLError:
             # Un params illeggibile e' comunque il segno che qualcuno l'ha usato
             return True
 
@@ -359,7 +362,20 @@ class HABAppManager:
             return _last_provision
 
         dest = self.config_dir()
-        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            return self._provision(src, dest)
+        except OSError as exc:
+            # Di solito un link al posto di una cartella (habapp/, rules/,
+            # params/): non si segue, e il provisioning si ferma qui (#1148)
+            msg = f"HABApp: provisioning fermato su openhab/conf/habapp: {exc}"
+            logger.warning(msg)
+            _last_provision = (False, msg)
+            return _last_provision
+
+    def _provision(self, src: Path, dest: Path) -> tuple[bool, str]:
+        global _last_provision
+        self._conf().mkdir(parents=True, exist_ok=True)
+        os.close(_open_dir(self._conf(), "habapp", create=True))
 
         # Auto-migrazione: impianto mai configurato -> deduci e fissa la scelta,
         # cosi' la deduzione avviene una volta sola e da qui in poi comanda
@@ -389,9 +405,9 @@ class HABAppManager:
         # Marker: da qui in poi si sa quale versione GIRA, non solo quale e'
         # a bordo. Senza, un OTA che porta sorgenti nuovi senza deployarli
         # faceva risultare la release "installata" con le regole vecchie attive.
-        _replace_private(dest / _VERSION_MARKER, f"{src.name}\n", OH_UID, OH_GID, 0o644)
+        _replace_private(dest / _VERSION_MARKER, self._conf(), f"{src.name}\n", OH_UID, OH_GID, 0o644)
 
-        _chown_tree(dest)
+        _chown_tree(dest, self._conf())
         self.secure_config_files()
 
         if not selected:
@@ -415,14 +431,14 @@ class HABAppManager:
         managed_libs = {lib for spec in _FUNCTIONS.values() for lib in spec["libs"]}
 
         for name in managed_rules - wanted_rules:
-            _rm_dir(dest / "rules" / name, f"regole '{name}' (funzione disattivata)")
+            _rm_dir(dest / "rules" / name, self._conf(), f"regole '{name}' (funzione disattivata)")
         for name in managed_libs - wanted_libs:
-            _rm_dir(dest / "lib" / name, f"libreria '{name}' (funzione disattivata)")
+            _rm_dir(dest / "lib" / name, self._conf(), f"libreria '{name}' (funzione disattivata)")
 
         for name in sorted(wanted_rules):
-            _replace_tree(src / "rules" / name, dest / "rules" / name, dest)
+            _replace_tree(src / "rules" / name, dest / "rules" / name, self._conf())
         for name in sorted(wanted_libs):
-            _replace_tree(src / "lib" / name, dest / "lib" / name, dest)
+            _replace_tree(src / "lib" / name, dest / "lib" / name, self._conf())
 
         # Base comune: va deployata sempre, anche senza funzioni attive, perche'
         # e' quello che le funzioni si aspettano di trovare gia' caricato.
@@ -431,12 +447,8 @@ class HABAppManager:
             if not source.is_file():
                 logger.warning("HABApp: regola di base assente nei sorgenti: rules/%s", rel)
                 continue
-            target = dest / "rules" / rel
-            if _link_on_path(target, dest):
-                logger.warning("HABApp: rules/%s non copiata, sul percorso c'e' un link", rel)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _replace_private(target, source.read_bytes(), OH_UID, OH_GID, 0o644)
+            _replace_private(dest / "rules" / rel, self._conf(), source.read_bytes(),
+                             OH_UID, OH_GID, 0o644, create_dirs=True)
 
         self.remove_obsolete_rules()
 
@@ -453,16 +465,22 @@ class HABAppManager:
         conf = self._data_path / "openhab" / "conf"
         for rel, replacement in _OBSOLETE_RULE_FILES.items():
             path = self.config_dir() / "rules" / rel
-            if not path.is_file():
+            try:
+                dfd, name = _at(path, conf)
+            except (OSError, ValueError):
                 continue
-            if not (conf / replacement).is_file():
-                logger.info("HABApp: rules/%s e' superato da %s, che pero' non e' a bordo: resta",
-                            rel, replacement)
-                continue
-            target = path.with_name(path.name + _OBSOLETE_SUFFIX)
-            path.replace(target)
+            try:
+                if not _is_regular_at(dfd, name):
+                    continue
+                if not (conf / replacement).is_file():
+                    logger.info("HABApp: rules/%s e' superato da %s, che pero' non e' a bordo: resta",
+                                rel, replacement)
+                    continue
+                os.replace(name, name + _OBSOLETE_SUFFIX, src_dir_fd=dfd, dst_dir_fd=dfd)
+            finally:
+                os.close(dfd)
             logger.warning("HABApp: tolto rules/%s, il suo lavoro lo fa %s (copia in %s)",
-                           rel, replacement, target.name)
+                           rel, replacement, name + _OBSOLETE_SUFFIX)
             removed.append(rel)
         return removed
 
@@ -471,26 +489,35 @@ class HABAppManager:
         configurazione dell'impianto. Le regole reggono il dict vuoto (tutte
         fanno `if '<chiave>' in cfg`), e infatti irrigation.yml/loads.yml
         nascono cosi'."""
-        pdir = self.params_dir()
-        pdir.mkdir(parents=True, exist_ok=True)
         for f in selected:
             pf = self.params_file(f)
-            if not pf.exists() and not pf.is_symlink():
-                _replace_private(pf, "{}\n", OH_UID, OH_GID, 0o644)
+            dfd, name = _at(pf, self._conf(), create=True)
+            try:
+                # O_EXCL: un file che c'e' gia' (o un link) non si tocca
+                _new_file_at(dfd, name, "{}\n", OH_UID, OH_GID, 0o644, exact=True)
                 logger.info("HABApp: creato params/%s vuoto", pf.name)
+            except FileExistsError:
+                pass
+            finally:
+                os.close(dfd)
 
     def _ensure_logging(self, src: Path, dest: Path) -> None:
         """logging.yml (livello WARN di default) deployato solo se manca: se un
         tecnico alza il livello a DEBUG per diagnosticare un impianto, un
         restart del container non deve riportarlo a WARN sotto il naso."""
-        dst = dest / "logging.yml"
-        if dst.exists() or dst.is_symlink():
-            return
         template = src / "logging.yml"
-        if not template.is_file():
-            logger.warning("HABApp: logging.yml assente nei sorgenti, non creato")
+        dfd, name = _at(dest / "logging.yml", self._conf())
+        try:
+            if _exists_at(dfd, name):
+                return
+            if not template.is_file():
+                logger.warning("HABApp: logging.yml assente nei sorgenti, non creato")
+                return
+            _new_file_at(dfd, name, template.read_bytes(), OH_UID, OH_GID, 0o644, exact=True)
+        except FileExistsError:
             return
-        _replace_private(dst, template.read_bytes(), OH_UID, OH_GID, 0o644)
+        finally:
+            os.close(dfd)
         logger.info("HABApp: creato logging.yml (livello di default WARN)")
 
     def _ensure_config(self, src: Path, dest: Path) -> tuple[bool, str]:
@@ -531,7 +558,7 @@ class HABAppManager:
         # vuoto (MQTT spento) e i fancoil broadlink_ir di un impianto migrato,
         # che pubblicano su MQTT, restavano muti (Redmine #339). localhost era il
         # broker nativo: nel container e' mosquitto.
-        old = _read_regular(dst)
+        old = _read_regular(dst, self._conf())
         if old:
             old_host, _, _ = _mqtt_host(old[0])
             if old_host:
@@ -542,13 +569,13 @@ class HABAppManager:
                     logger.info("HABApp: broker MQTT della config precedente tenuto (%s)", new_host)
 
         if old:
-            backup = _backup_private(dst, old[0], old[1].st_uid, old[1].st_gid)
+            backup = _backup_private(dst, self._conf(), old[0], old[1].st_uid, old[1].st_gid)
             logger.warning(
                 "HABApp: config.yml senza token valido, rigenerato dal template "
-                "(copia del precedente in %s)", backup.name,
+                "(copia del precedente in %s)", backup,
             )
 
-        _replace_private(dst, text, OH_UID, OH_GID)   # 0600: il token admin in chiaro (#774)
+        _replace_private(dst, self._conf(), text, OH_UID, OH_GID)   # 0600: il token admin in chiaro (#774)
         logger.info("HABApp: config.yml scritto con un nuovo token admin")
         return (True, "")
 
@@ -577,7 +604,7 @@ class HABAppManager:
         if svc is None or svc.network_mode == "host":
             return ""
         cfg_file = self.config_dir() / "config.yml"
-        cur = _read_regular(cfg_file)
+        cur = _read_regular(cfg_file, self._conf())
         if not cur:
             return ""
         text, st = cur
@@ -595,8 +622,8 @@ class HABAppManager:
                 return ""
             if self._probe(current) is not False or not self._probe(wanted):
                 return ""
-        _backup_private(cfg_file, text, st.st_uid, st.st_gid)
-        _replace_private(cfg_file, text[:m.start(2)] + wanted + text[m.end(2):], st.st_uid, st.st_gid)
+        _backup_private(cfg_file, self._conf(), text, st.st_uid, st.st_gid)
+        _replace_private(cfg_file, self._conf(), text[:m.start(2)] + wanted + text[m.end(2):], st.st_uid, st.st_gid)
         return f"{current} -> {wanted}"
 
     def fix_mqtt_host(self) -> str:
@@ -607,15 +634,15 @@ class HABAppManager:
         if svc is None or svc.network_mode == "host":
             return ""
         cfg_file = self.config_dir() / "config.yml"
-        cur = _read_regular(cfg_file)
+        cur = _read_regular(cfg_file, self._conf())
         if not cur:
             return ""
         text, st = cur
         host, a, b = _mqtt_host(text)
         if host not in _LOOPBACK_HOSTS:
             return ""
-        _backup_private(cfg_file, text, st.st_uid, st.st_gid)
-        _replace_private(cfg_file, text[:a] + "mosquitto" + text[b:], st.st_uid, st.st_gid)
+        _backup_private(cfg_file, self._conf(), text, st.st_uid, st.st_gid)
+        _replace_private(cfg_file, self._conf(), text[:a] + "mosquitto" + text[b:], st.st_uid, st.st_gid)
         return f"{host} -> mosquitto"
 
     def _engine_version(self) -> tuple[int, ...] | None:
@@ -636,7 +663,7 @@ class HABAppManager:
         Copia del file prima in config.yml.bak-<epoca>-<a caso>. Ritorna cosa e' stato
         fatto, vuoto se niente."""
         cfg_file = self.config_dir() / "config.yml"
-        cur = _read_regular(cfg_file)
+        cur = _read_regular(cfg_file, self._conf())
         if not cur:
             return ""
         text, st = cur
@@ -677,10 +704,10 @@ class HABAppManager:
                 "convertirlo da solo, va corretto a mano (Redmine #828)")
             return ""
 
-        backup = _backup_private(cfg_file, text, st.st_uid, st.st_gid)
-        _replace_private(cfg_file, new, st.st_uid, st.st_gid)   # 0600: token in chiaro (#774)
+        backup = _backup_private(cfg_file, self._conf(), text, st.st_uid, st.st_gid)
+        _replace_private(cfg_file, self._conf(), new, st.st_uid, st.st_gid)   # 0600: token in chiaro (#774)
         msg = "config.yml nel formato di HABApp 26: " + ", ".join(done)
-        logger.warning("HABApp: %s (copia del precedente in %s)", msg, backup.name)
+        logger.warning("HABApp: %s (copia del precedente in %s)", msg, backup)
         return msg
 
     def _probe(self, url: str) -> bool | None:
@@ -700,7 +727,7 @@ class HABAppManager:
         return svc is not None and svc.enabled
 
     def _read_token(self, cfg_file: Path) -> str:
-        cur = _read_regular(cfg_file)
+        cur = _read_regular(cfg_file, self._conf())
         if not cur:
             return ""
         try:
@@ -726,7 +753,7 @@ class HABAppManager:
         HABApp legge config.yml solo all'avvio: chi chiama poi lo ricrea."""
         cfg_file = self.config_dir() / "config.yml"
         old = self._read_token(cfg_file)
-        cur = _read_regular(cfg_file)
+        cur = _read_regular(cfg_file, self._conf())
         if not old or not cur:
             return (False, "config.yml senza token")
         text, st = cur
@@ -735,7 +762,7 @@ class HABAppManager:
         token, err = self._mint_token()
         if not token:
             return (False, f"token nuovo non coniato: {err}")
-        _replace_private(cfg_file, text.replace(old, token), st.st_uid, st.st_gid)  # 0600 (#774)
+        _replace_private(cfg_file, self._conf(), text.replace(old, token), st.st_uid, st.st_gid)  # 0600 (#774)
         logger.warning("HABApp: token sconosciuto a OpenHAB sostituito in config.yml")
         return (True, "")
 
@@ -750,14 +777,28 @@ class HABAppManager:
         """config.yml e le sue copie hanno il token admin di OpenHAB in chiaro:
         0600, leggibili solo da 9001 (HABApp e OpenHAB, Redmine #774)."""
         fixed = []
-        d = self.config_dir()
-        for f in sorted(d.glob("config.yml*")):
-            try:
-                if f.is_file() and not f.is_symlink() and f.stat().st_mode & 0o077:
-                    f.chmod(0o600)
-                    fixed.append(f.name)
-            except OSError as exc:
-                logger.warning("HABApp: permessi di %s non sistemati: %s", f.name, exc)
+        try:
+            dfd = _open_dir(self._conf(), "habapp")
+        except OSError as exc:
+            logger.warning("HABApp: permessi di config.yml non sistemati: %s", exc)
+            return fixed
+        try:
+            for name in sorted(n for n in os.listdir(dfd) if n.startswith("config.yml")):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                except OSError:
+                    continue            # un link, o sparito
+                try:
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_mode & 0o077:
+                        os.fchmod(fd, 0o600)
+                        fixed.append(name)
+                except OSError as exc:
+                    logger.warning("HABApp: permessi di %s non sistemati: %s", name, exc)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(dfd)
         if fixed:
             logger.info("HABApp: permessi 0600 su %s", ", ".join(fixed))
         return fixed
@@ -852,7 +893,7 @@ class HABAppManager:
 
             # rename atomico (stesso filesystem di base) + owner del container
             extracted.rename(dest)
-            _chown_tree(dest)
+            _chown_tree(dest, base)
         finally:
             if tmp_tar.exists():
                 tmp_tar.unlink()
@@ -882,7 +923,7 @@ class HABAppManager:
     def read_params(self, function: str) -> str:
         if function not in _FUNCTIONS:
             raise KeyError(function)
-        cur = _read_regular(self.params_file(function))
+        cur = _read_regular(self.params_file(function), self._conf())
         return cur[0] if cur else "{}\n"
 
     def write_params(self, function: str, content: str) -> None:
@@ -902,15 +943,15 @@ class HABAppManager:
             )
 
         pf = self.params_file(function)
-        pf.parent.mkdir(parents=True, exist_ok=True)
-        cur = _read_regular(pf)
+        cur = _read_regular(pf, self._conf())
         if cur:
-            _replace_private(pf.with_name(f"{pf.name}.bak"), cur[0], OH_UID, OH_GID, 0o644)
+            _replace_private(pf.with_name(f"{pf.name}.bak"), self._conf(), cur[0],
+                             OH_UID, OH_GID, 0o644, create_dirs=True)
 
         # Scrittura atomica: HABApp sta guardando questo file, non deve mai
         # vederlo a meta'.
-        _replace_private(pf, content if content.endswith("\n") else content + "\n",
-                         OH_UID, OH_GID, 0o644)
+        _replace_private(pf, self._conf(), content if content.endswith("\n") else content + "\n",
+                         OH_UID, OH_GID, 0o644, create_dirs=True)
         logger.info("HABApp: params/%s salvato", pf.name)
 
     # ------------------------------------------------------------------
@@ -943,19 +984,74 @@ class HABAppManager:
 # Helper filesystem
 # ----------------------------------------------------------------------
 
-# La cartella di HABApp la scrive anche il suo container (9001), e il controller
-# gira da root: un link messo li' gli farebbe leggere, scrivere o cambiare di
-# proprietario un file dell'host. Quindi qui dentro niente si apre seguendo un
-# link: si legge con O_NOFOLLOW, si scrive un file nuovo (mkstemp, O_EXCL e nome a
-# caso) e lo si mette al posto giusto con un rename, che sostituisce un link senza
-# seguirlo; proprietario e permessi si cambiano sul file aperto.
+# La cartella di HABApp la scrive anche il suo container (9001), e openhab/conf
+# anche OpenHAB (9001); il controller gira da root. Un link messo li' gli farebbe
+# leggere, scrivere o cambiare di proprietario un file dell'host, anche al posto
+# di una cartella (habapp/, params/, rules/) e anche fra un controllo e l'uso.
+# Quindi qui dentro si lavora a partire da una cartella aperta (fd): da
+# openhab/conf, che non si sostituisce, si scende un pezzo alla volta con
+# O_NOFOLLOW (un link da' errore), e ogni operazione e' relativa a quel fd
+# (dir_fd). I file si scrivono nuovi (O_EXCL, nome a caso) e si mettono al posto
+# giusto con un rename, che sostituisce un link senza seguirlo; proprietario e
+# permessi si cambiano sul file aperto (Redmine #1148).
 
-def _read_regular(path: Path) -> tuple[str, os.stat_result] | None:
-    """Testo e stat di un file regolare; None se manca, e' un link o non e' un file."""
+def _open_dir(base: Path, rel: str | Path = "", create: bool = False) -> int:
+    """fd della cartella base/rel. base e' fidata; sotto, un pezzo alla volta
+    senza seguire link. create: le cartelle mancanti si creano, di 9001."""
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        for part in Path(rel).parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                    os.chown(part, OH_UID, OH_GID, dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _at(path: Path, base: Path, create: bool = False) -> tuple[int, str]:
+    """(fd della cartella che contiene path, nome di path): chi chiama chiude il fd."""
+    rel = path.relative_to(base)
+    if not rel.parts:
+        raise ValueError(f"{path} e' la base stessa")
+    return _open_dir(base, rel.parent, create), rel.name
+
+
+def _exists_at(dfd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _is_regular_at(dfd: int, name: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _read_regular(path: Path, base: Path) -> tuple[str, os.stat_result] | None:
+    """Testo e stat di un file regolare; None se manca, e' un link (lui o una
+    cartella sopra, fino a base) o non e' un file."""
+    try:
+        dfd, name = _at(path, base)
+    except (OSError, ValueError):
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     except OSError:
         return None
+    finally:
+        os.close(dfd)
     with os.fdopen(fd, "r") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -963,9 +1059,22 @@ def _read_regular(path: Path) -> tuple[str, os.stat_result] | None:
         return fh.read(), st
 
 
-def _new_private_file(directory: Path, prefix: str, data: str | bytes,
-                      uid: int, gid: int, mode: int = 0o600) -> Path:
-    fd, name = tempfile.mkstemp(prefix=prefix, dir=directory)
+def _new_file_at(dfd: int, name: str, data: str | bytes, uid: int, gid: int,
+                 mode: int = 0o600, exact: bool = False) -> str:
+    """Un file nuovo nella cartella dfd: col nome esatto (FileExistsError se
+    c'e' gia' qualcosa, link compreso) o, con exact=False, name come prefisso e
+    otto caratteri a caso. Ritorna il nome."""
+    for _ in range(100):
+        fname = name if exact else name + secrets.token_hex(4)
+        try:
+            fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=dfd)
+            break
+        except FileExistsError:
+            if exact:
+                raise
+    else:
+        raise FileExistsError(name)
     try:
         with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as fh:
             os.fchown(fh.fileno(), uid, gid)
@@ -973,62 +1082,94 @@ def _new_private_file(directory: Path, prefix: str, data: str | bytes,
             fh.write(data)
     except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(name)
+            os.unlink(fname, dir_fd=dfd)
         raise
-    return Path(name)
+    return fname
 
 
-def _replace_private(path: Path, data: str | bytes, uid: int, gid: int,
-                     mode: int = 0o600) -> None:
+def _replace_private(path: Path, base: Path, data: str | bytes, uid: int, gid: int,
+                     mode: int = 0o600, create_dirs: bool = False) -> None:
     """Scrive path con un file nuovo e un rename: chi lo guarda (HABApp) non lo
     vede mai a meta', e un link al suo posto si sostituisce senza seguirlo."""
-    tmp = _new_private_file(path.parent, f".{path.name}.", data, uid, gid, mode)
+    dfd, name = _at(path, base, create_dirs)
     try:
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        tmp = _new_file_at(dfd, f".{name}.", data, uid, gid, mode)
+        try:
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dfd)
+            raise
+    finally:
+        os.close(dfd)
 
 
-def _backup_private(path: Path, text: str, uid: int, gid: int) -> Path:
+def _backup_private(path: Path, base: Path, text: str, uid: int, gid: int) -> str:
     """Copia di config.yml (col token in chiaro, 0600) accanto all'originale,
-    config.yml.bak-<epoca>-<a caso>."""
-    return _new_private_file(path.parent, f"{path.name}.bak-{int(time.time())}-", text, uid, gid)
+    config.yml.bak-<epoca>-<a caso>. Ritorna il nome."""
+    dfd, name = _at(path, base)
+    try:
+        return _new_file_at(dfd, f"{name}.bak-{int(time.time())}-", text, uid, gid)
+    finally:
+        os.close(dfd)
 
 
-def _link_on_path(path: Path, base: Path) -> Path | None:
-    """Il primo link fra base (esclusa) e path (compreso), None se non ce ne sono."""
-    p = base
-    for part in path.relative_to(base).parts:
-        p = p / part
-        if p.is_symlink():
-            return p
-    return None
+def _remove_at(dfd: int, name: str) -> None:
+    """Toglie name dalla cartella dfd senza seguire link: una cartella con rmtree
+    (che lavora sui fd), un file o un link con unlink."""
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(name, dir_fd=dfd)
+    else:
+        os.unlink(name, dir_fd=dfd)
+
+
+def _copy_tree_at(src: Path, pfd: int, name: str) -> None:
+    """Copia src (sorgenti del controller, fidati) in una cartella nuova name
+    dentro pfd, tutto di 9001. __pycache__ e .pyc no: sarebbero di un'altra
+    versione di Python rispetto a quella del container."""
+    os.mkdir(name, 0o755, dir_fd=pfd)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+    try:
+        os.fchown(fd, OH_UID, OH_GID)
+        for entry in sorted(src.iterdir()):
+            if entry.name == "__pycache__" or entry.suffix == ".pyc" or entry.is_symlink():
+                continue
+            if entry.is_dir():
+                _copy_tree_at(entry, fd, entry.name)
+            elif entry.is_file():
+                _new_file_at(fd, entry.name, entry.read_bytes(), OH_UID, OH_GID,
+                             stat.S_IMODE(entry.stat().st_mode), exact=True)
+    finally:
+        os.close(fd)
 
 
 def _replace_tree(src: Path, dst: Path, base: Path) -> None:
     if not src.is_dir():
         logger.warning("HABApp: sorgente '%s' assente, salto", src)
         return
-    link = _link_on_path(dst, base)
-    if link == dst:
-        dst.unlink()
-    elif link is not None:
-        logger.warning("HABApp: %s non aggiornata, sul percorso c'e' un link (%s)", dst, link)
+    dfd, name = _at(dst, base, create=True)
+    try:
+        _remove_at(dfd, name)
+        _copy_tree_at(src, dfd, name)
+    finally:
+        os.close(dfd)
+
+
+def _rm_dir(path: Path, base: Path, why: str) -> None:
+    try:
+        dfd, name = _at(path, base)
+    except FileNotFoundError:
         return
-    elif dst.exists():
-        shutil.rmtree(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    # __pycache__ dei sorgenti: inutile portarselo dietro (e sarebbe di un'altra
-    # versione di Python rispetto a quella del container)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-
-
-def _rm_dir(path: Path, why: str) -> None:
-    if path.is_dir():
-        shutil.rmtree(path)
-        logger.info("HABApp: rimosse %s", why)
+    try:
+        if _exists_at(dfd, name):
+            _remove_at(dfd, name)
+            logger.info("HABApp: rimosse %s", why)
+    finally:
+        os.close(dfd)
 
 
 def _sha256_file(path: Path) -> str:
@@ -1051,15 +1192,26 @@ def _safe_extract(tf: tarfile.TarFile, dest: Path) -> None:
     tf.extractall(dest)
 
 
-def _chown(path: Path) -> None:
+def _chown_at(dfd: int, name: str) -> None:
     try:
         # mai attraverso un link: lo puo' mettere li' il container
-        os.chown(path, OH_UID, OH_GID, follow_symlinks=False)
+        os.chown(name, OH_UID, OH_GID, dir_fd=dfd, follow_symlinks=False)
     except OSError as exc:
-        logger.warning("HABApp: chown di %s fallito: %s", path, exc)
+        logger.warning("HABApp: chown di %s fallito: %s", name, exc)
 
 
-def _chown_tree(root: Path) -> None:
-    _chown(root)
-    for p in root.rglob("*"):
-        _chown(p)
+def _chown_tree(root: Path, base: Path) -> None:
+    """root e tutto cio' che sta sotto a 9001. fwalk lavora sui fd e non entra
+    nei link; root si apre da base senza seguire link."""
+    try:
+        dfd, name = _at(root, base)
+    except (OSError, ValueError) as exc:
+        logger.warning("HABApp: chown di %s non fatto: %s", root, exc)
+        return
+    try:
+        _chown_at(dfd, name)
+        for _dirpath, dirnames, filenames, fd in os.fwalk(name, dir_fd=dfd, follow_symlinks=False):
+            for n in dirnames + filenames:
+                _chown_at(fd, n)
+    finally:
+        os.close(dfd)
