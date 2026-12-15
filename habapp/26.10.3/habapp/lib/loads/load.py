@@ -22,7 +22,15 @@ class Load(HABApp.Rule):
         self.openhab.create_item("Switch", itemName, label=self.label, tags=['WhiteGood'], groups=["gLoads"])
         self.openhab.send_command(itemName, "ON")
 
-        self._type = load['type']
+        #NC si tratta come NO (Redmine #303). Il carico vale "ON = collegato": un contatto
+        #davvero normalmente chiuso si inverte verso il rele' (profilo sul link o item a parte),
+        #non rispondendo agli eventi dell'item stesso. L'inversione qui rispondeva al proprio
+        #cambio di stato col comando opposto, e il rele' commutava all'infinito.
+        self._type = str(load['type']).strip().upper()
+        if self._type == "NC":
+            log.warning(f"Carico {self.name}: type NC trattato come NO (ON = carico collegato). "
+                        "Se il contatto e' davvero NC, inverti sul link dell'item (Redmine #303)")
+            self._type = "NO"
         self._status = "ON"
         self._priority = None #load['priority']
         self._consumptionWhenDisconnected = 0.0
@@ -34,12 +42,7 @@ class Load(HABApp.Rule):
         status = str(event.value)
         self.nonc(status)
 
-#used to convert onoff to the right value wether load is a switch of type NO (normally open) or NC (normally closed)
+#manda al carico lo stato che ha preso: con NO e' lo stesso valore, quindi nessun nuovo
+#cambio di stato e nessun ciclo. L'inversione per NC non c'e' piu' (Redmine #303).
     def nonc(self, status):
-        if self._type == "NO":
-            self.openhab.send_command(self.name, status)
-        if self._type == "NC":
-            if status == "ON":
-                self.openhab.send_command(self.name, "OFF")
-            if status == "OFF":
-                self.openhab.send_command(self.name, "ON")
+        self.openhab.send_command(self.name, status)

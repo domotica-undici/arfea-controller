@@ -26,7 +26,10 @@
 #   migrati dal vecchio stack: utenti OpenHAB con password banale (admin/admin),
 #   Samba acceso con guest, mosquitto anonimo dove il nativo aveva la password,
 #   docker-socket-proxy ancora presente; piu' sistema fuori supporto e
-#   aggiornamenti automatici di serie senza esclusioni. Avvisa e basta.
+#   aggiornamenti automatici di serie senza esclusioni; inode di / sopra l'80%,
+#   posta in coda di exim4, dpkg lasciato a meta', righe del cron che usano
+#   l'OpenHAB nativo, frontail acceso o i suoi avanzi (Redmine #845, #846, #608).
+#   Avvisa e basta, col comando che sistema ogni cosa.
 # password-openhab: utenti OpenHAB con password banale (quelli del rilievo).
 #   Senza --apply li elenca e prova la console Karaf. Con --apply: password nuova
 #   casuale dalla console Karaf, OpenHAB acceso (niente riavvio), sessioni di

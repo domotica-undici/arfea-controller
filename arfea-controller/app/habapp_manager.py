@@ -716,6 +716,37 @@ class HABAppManager:
         user = str(user or "")
         return user if _TOKEN_RE.match(user) else ""
 
+    def current_token(self) -> str:
+        """Il token di OpenHAB che HABApp usa adesso (da config.yml), "" se manca."""
+        return self._read_token(self.config_dir() / "config.yml")
+
+    def replace_token(self) -> tuple[bool, str]:
+        """Mette in config.yml un token nuovo al posto di quello che OpenHAB non
+        conosce (Redmine #285: coniato col disco pieno, OpenHAB non l'aveva
+        salvato e rispondeva «Unknown API token» a ogni richiesta di HABApp).
+
+        Cambia solo il token: il resto del file (location, mqtt, ...) resta.
+        Niente copia del file vecchio: il token che aveva non vale piu' niente.
+        HABApp legge config.yml solo all'avvio: chi chiama poi lo ricrea."""
+        cfg_file = self.config_dir() / "config.yml"
+        old = self._read_token(cfg_file)
+        if not old:
+            return (False, "config.yml senza token")
+        text = cfg_file.read_text()
+        if text.count(old) != 1:
+            return (False, "il token non compare una volta sola in config.yml")
+        token, err = self._mint_token()
+        if not token:
+            return (False, f"token nuovo non coniato: {err}")
+        st = cfg_file.stat()
+        tmp = cfg_file.with_name(".config.yml.nuovo")
+        tmp.write_text(text.replace(old, token))
+        os.chown(tmp, st.st_uid, st.st_gid)
+        tmp.chmod(0o600)          # il token admin in chiaro (Redmine #774)
+        tmp.replace(cfg_file)
+        logger.warning("HABApp: token sconosciuto a OpenHAB sostituito in config.yml")
+        return (True, "")
+
     def current_token_name(self) -> str:
         """Nome del token admin che HABApp usa adesso (da config.yml), "" se non
         c'e' o non si legge: in quel caso i token di HABApp non si revocano."""

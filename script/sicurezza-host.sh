@@ -323,6 +323,58 @@ aggiornamenti() {
 }
 
 # --------------------------------------------------------------------------- rilievo (sola lettura)
+# Le righe attive del cron che entrano nelle cartelle dell'OpenHAB nativo, come le cerca
+# pulizia-post-migrazione.sh (Redmine #846): crontab degli utenti, /etc/crontab e
+# /etc/cron.d (non i file col punto nel nome: cron li salta); le assegnazioni (PATH=...) no.
+CRON_LINE=$'^[[:space:]]*[^#[:space:]].*[[:space:]=:;"\'(`<>|&]/(etc|var/lib|usr/share|var/log)/openhab'
+CRON_DIR=$'/(etc|var/lib|usr/share|var/log)/openhab[^[:space:]/;&|"\')]*'
+cron_nativo() {
+  local f l dove p
+  for f in /var/spool/cron/crontabs/* /etc/crontab /etc/cron.d/*; do
+    [[ -f $f ]] || continue
+    [[ $f == /etc/cron.d/* && ${f##*/} == *.* ]] && continue
+    if [[ $f == /var/spool/cron/crontabs/* ]]; then dove="crontab di ${f##*/}"; else dove=$f; fi
+    while IFS= read -r l; do
+      p=$(grep -oE "$CRON_DIR" <<<"$l" | head -n1)
+      if [[ -n $p && ! -e $p ]]; then p=" ($p non c'e' piu': fallisce)"; else p=""; fi
+      echo "$dove: ${l:0:140}$p"
+    done < <(grep -E "$CRON_LINE" "$f" 2>/dev/null | grep -vE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=')
+  done
+  return 0
+}
+# Gli avanzi di frontail che toglie pulizia-post-migrazione.sh --nativo (Redmine #608),
+# una voce per riga: il clone di openHABian in /opt/frontail, i link di npm,
+# /usr/lib/node_modules senza nodejs, l'utente e il gruppo, il riquadro "openHAB Log
+# Viewer" nella UI di OpenHAB (righe di runtime.cfg e proprieta' salvate)
+frontail_avanzi() {
+  local p n rt=$DATA/openhab/conf/services/runtime.cfg
+  for p in /opt/frontail /usr/lib/node_modules/frontail /usr/bin/frontail /usr/local/bin/frontail; do
+    [[ -e $p || -L $p ]] || continue
+    [[ $p == */bin/frontail && ! -L $p ]] && continue
+    if [[ -L $p ]]; then echo "$p -> $(readlink "$p")"; else echo "$p ($(du -sh "$p" 2>/dev/null | cut -f1))"; fi
+  done
+  if [[ -d /usr/lib/node_modules ]] && ! dpkg-query -W -f='${Status}' nodejs 2>/dev/null | grep -q 'install ok installed' \
+     && ! dpkg -S '/usr/lib/node_modules*' >/dev/null 2>&1; then
+    echo "/usr/lib/node_modules senza nodejs ($(du -sh /usr/lib/node_modules 2>/dev/null | cut -f1))"
+  fi
+  getent passwd frontail >/dev/null && echo "utente frontail"
+  getent group frontail >/dev/null && echo "gruppo frontail"
+  n=$(grep -csE '^[[:space:]]*[A-Za-z0-9_.-]+:frontail-link-' "$rt" 2>/dev/null)
+  [[ ${n:-0} -gt 0 ]] && echo "riquadro \"openHAB Log Viewer\" nella UI di OpenHAB: $n righe in $rt"
+  grep -rlsE '^frontail-link-' "$DATA/openhab/userdata/config" --include='*.config' | grep -q . \
+    && echo "riquadro \"openHAB Log Viewer\" nella configurazione salvata di OpenHAB (userdata/config)"
+  return 0
+}
+# Il comando che toglie righe del cron e avanzi di frontail: sulla centralina, se il
+# controller vi ha gia' portato una pulizia che lo fa; se no dal PC
+cmd_pulizia() {
+  local s=$DATA/arfea-controller/script/pulizia-post-migrazione.sh
+  if grep -qs 'Redmine #846' "$s"; then
+    echo "sudo bash $s --nativo (prova a vuoto), poi sudo bash $s --apply --nativo"
+  else
+    echo "dal PC ./script/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --nativo (prova a vuoto), poi ./script/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --apply --nativo"
+  fi
+}
 rilievo() {
   local prob=() sup
   sup=$(supporto)
@@ -423,6 +475,84 @@ rilievo() {
       log "PROBLEMA: servizi VPN senza config, ripartono di continuo: ${rotti[*]} (systemctl disable --now <nome>)"
       prob+=("servizi openvpn senza config")
     fi
+  fi
+
+  # Inode di / (Redmine #845): su un impianto li aveva finiti la posta di cron mai
+  # consegnata (809.818 file in /var/spool/exim4, con 4,7 GB liberi). Senza inode apt
+  # si ferma a meta' e dpkg resta interrotto.
+  local iu ifree
+  read -r iu ifree < <(df -Pi / 2>/dev/null | awk 'NR == 2 {sub(/%$/, "", $5); print $5, $4}')
+  if [[ ${iu:-} =~ ^[0-9]+$ ]] && (( iu >= 80 )); then
+    log "PROBLEMA: inode di / in uso al $iu% ($ifree liberi). Dove sono: sudo du --inodes -x -d 3 / 2>/dev/null | sort -n | tail -15"
+    prob+=("inode di / al $iu%")
+  elif [[ ${iu:-} =~ ^[0-9]+$ ]]; then
+    log "inode di /: $iu% in uso"
+  fi
+
+  # Posta in coda di exim4: cron manda per posta ogni errore, e se non si consegna resta li'
+  local ex=/var/spool/exim4 en ekb
+  if [[ -d $ex/input || -d $ex/msglog ]]; then
+    en=$(timeout 300 find "$ex/input" "$ex/msglog" -type f 2>/dev/null | wc -l)
+    ekb=$(timeout 300 du -sk "$ex/input" "$ex/msglog" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    if (( en > 1000 || ekb > 102400 )); then
+      log "PROBLEMA: posta in coda di exim4: $en file, $(dim "$ekb") in $ex/input e $ex/msglog (di solito errori di cron mai consegnati)"
+      # exim4 da solo: exiqgrep vuole moduli perl che sulle installazioni minime mancano
+      if command -v exim4 >/dev/null 2>&1; then
+        log "     quanti messaggi e quanti congelati: sudo exim4 -bpc; sudo exim4 -bp | grep -c frozen"
+        log "     per togliere i congelati: sudo exim4 -bp | awk '/frozen/ {print \$3}' | sudo xargs -r exim4 -Mrm"
+      else
+        log "     exim4 non c'e' piu', la coda si toglie con: sudo rm -rf $ex/input $ex/msglog"
+      fi
+      prob+=("posta di exim4 in coda ($en file)")
+    elif (( en > 0 )); then
+      log "posta in coda di exim4: $en file, $(dim "$ekb")"
+    fi
+  fi
+
+  # dpkg lasciato a meta' (Redmine #845): senza inode un apt install si e' fermato a meta',
+  # e da li' ogni apt (aggiornamenti di sicurezza compresi) si ferma su "dpkg e' stato
+  # interrotto". Due segni: pacchetti non configurati (dpkg --audit) e i file di
+  # /var/lib/dpkg/updates, che apt guarda per dire che dpkg e' stato interrotto
+  local da dp
+  da=$(timeout 60 dpkg --audit 2>/dev/null)
+  dp=$(grep -E '^ [^ ]' <<<"$da" | awk '{print $1}' | sort -u | paste -sd ' ')
+  if [[ -n $da ]] || compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
+    log "PROBLEMA: dpkg lasciato a meta': ogni apt, aggiornamenti di sicurezza compresi, si ferma${dp:+ (pacchetti: $dp)}"
+    log "     prima spazio e inode liberi (sopra), poi: sudo dpkg --configure -a && sudo dpkg --audit"
+    prob+=("dpkg lasciato a meta'")
+  fi
+
+  # Righe del cron che entrano nelle cartelle dell'OpenHAB nativo (Redmine #846): tolto il
+  # nativo falliscono a ogni giro, e la posta dell'errore va in coda (sopra)
+  local cr l
+  cr=$(cron_nativo)
+  if [[ -n $cr ]]; then
+    log "PROBLEMA: righe del cron che usano l'OpenHAB nativo (senza il nativo falliscono a ogni giro e cron manda la posta dell'errore):"
+    while IFS= read -r l; do log "     $l"; done <<<"$cr"
+    log "     si tolgono con: $(cmd_pulizia)"
+    prob+=("righe del cron dell'OpenHAB nativo")
+  fi
+
+  # frontail, il Log Viewer di openHABian (Redmine #608): acceso mostra i log di OpenHAB
+  # sulla 9001 senza password; spento ne restano gli avanzi
+  local fa fp="" p
+  # frontail gira con node (o col suo nome); non uno zombie (riga di comando vuota) ne' un grep
+  for p in $(pgrep -f frontail 2>/dev/null); do
+    grep -qxE 'node|nodejs|frontail' "/proc/$p/comm" 2>/dev/null || continue
+    [[ -n $(tr -d '\0' <"/proc/$p/cmdline" 2>/dev/null) ]] && fp+="$p "
+  done
+  if systemctl is-active -q frontail 2>/dev/null; then
+    log "PROBLEMA: frontail acceso: mostra i log di OpenHAB sulla 9001 senza password. Si spegne con: sudo systemctl stop frontail && sudo systemctl disable frontail"
+    prob+=("frontail acceso, log senza password")
+  elif [[ -n $fp ]]; then
+    log "PROBLEMA: un processo frontail gira: mostra i log di OpenHAB sulla 9001 senza password ($(ps -o pid=,args= -p "${fp% }" 2>/dev/null | head -n2 | cut -c1-100 | tr '\n' ' '))"
+    prob+=("frontail acceso, log senza password")
+  fi
+  fa=$(frontail_avanzi)
+  if [[ -n $fa ]]; then
+    log "PROBLEMA: avanzi di frontail: $(paste -sd ';' <<<"$fa" | sed 's/;/; /g')"
+    log "     si tolgono con: $(cmd_pulizia)"
+    prob+=("avanzi di frontail")
   fi
 
   # SSH (solo informazione: lo sistema ssh-solo-chiave.sh)

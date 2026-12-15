@@ -67,3 +67,36 @@ class Utils(HABApp.Rule):
 
     def set_stateDescription_metadata(self, itemName, pattern):
         self.openhab.set_metadata(itemName, "stateDescription", "displayState", {"pattern": str(pattern)} )
+
+
+    def create_group(self, itemName, **kwargs):
+        create_group(self.openhab, itemName, **kwargs)
+
+
+def create_group(openhab, itemName, label=None, category=None, tags=None, groups=None,
+                 group_type=None, group_function=None, group_function_params=None):
+    """create_item di un gruppo, ma solo se manca o e' diverso da come lo si vuole.
+
+    OpenHAB 5 manda l'evento di un gruppo con funzione senza parametri (SUM, MAX)
+    senza il campo params, e HABApp lo scarta con un errore nel log a ogni avvio
+    (Redmine #518, #829). Un gruppo gia' com'e' non si riscrive: niente evento,
+    niente errore. Se qualcosa e' diverso, o non si riesce a leggerlo, si crea
+    come prima."""
+    try:
+        cur = openhab.get_item(itemName) if openhab.item_exists(itemName) else None
+    except Exception:
+        cur = None
+    if cur is not None and cur.type == 'Group':
+        fn = cur.group_function
+        same = (cur.group_type == group_type
+                and (fn.name if fn else None) == group_function
+                and tuple(fn.params if fn else ()) == tuple(group_function_params or ())
+                and (cur.label or None) == (label or None)
+                and (cur.category or None) == (category or None)
+                and set(cur.tags or ()) == set(tags or ())
+                and set(cur.groups or ()) == set(groups or ()))
+        if same:
+            return
+    openhab.create_item("Group", itemName, label=label, category=category, tags=tags,
+                        groups=groups, group_type=group_type, group_function=group_function,
+                        group_function_params=group_function_params)

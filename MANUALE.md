@@ -290,6 +290,14 @@ mappano ttyAML1 coi loro container, ricrea dal controller quelli rimasti senza e
 controlla nei log che aprano la seriale. Si lancia anche su una centralina sola (`--centralina <alias>`)
 o dalla centralina stessa (`sudo bash ripara-ttyaml1.sh --qui`).
 
+Dal controller 1.9.11 (Redmine #539) il controller guarda gli stessi casi e avvisa,
+senza toccare `/boot`: riga nel log all'avvio, stato nella card *Dispositivi* e, se un
+servizio acceso o Undici usa ttyAML1, un avviso in *Da guardare*. L'avviso più
+importante arriva **prima** del guasto: kernel nuovo installato e non ancora avviato,
+senza l'overlay («al prossimo riavvio ttyAML1 sparisce»). Lo stato completo:
+`curl -H "X-API-Key: $K" localhost:8888/api/system/ttyaml1`. La correzione resta lo
+script qui sopra.
+
 > Modificare `devices`/`environment` richiede un **recreate** del container, non
 > un semplice restart (vedi [§5.4](#54-restart-vs-recreate)).
 
@@ -679,7 +687,9 @@ di apt e dpkg resta: è l'unico modo di sapere poi quale pacchetto se n'è andat
 mette anche un tetto fisso di 200 MB (`/etc/systemd/journald.conf.d/arfea.conf`), se nessuno
 ne ha già messo uno: ridurlo una volta non basta, perché un servizio che riparte in ciclo lo
 riporta a 1 GB in pochi giorni (Redmine #367). Toglie anche il repository apt di NodeSource
-(openHABian lo metteva per frontail) quando nodejs non c'è o se ne va con `--pacchetti`. Con
+(openHABian lo metteva per frontail) quando nodejs non c'è o se ne va con `--pacchetti`. Una
+coda di posta di exim4 grande (più di 1000 file o 100 MB in `/var/spool/exim4`) non la tocca:
+la segnala, coi comandi per contarla e per togliere i messaggi congelati. Con
 `--nativo`, solo col container `openhab` sano, toglie l'OpenHAB nativo, 2.x compreso: i
 pacchetti `openhab*` senza purge (il purge cancellerebbe l'utente `openhab`, che su openHABian
 possiede `/opt` e `/srv`), le cartelle, i conffile rimasti (`/etc/default/openhab`,
@@ -690,8 +700,28 @@ repository apt di OpenHAB con la sua chiave e openHABian (`/opt/openhabian`,
 login dà `openhab3_is_installed: command not found` e gli errori di `version.properties`,
 diventa `.bash_profile.disabled-arfea` (Redmine #398, #399). openHABian resta se qualcos'altro
 lo nomina ancora, e `/etc/init.d/openhabian-config` (mette il governor della CPU) se è attivo
-all'avvio: lo script lo dice. Alla fine controlla che del nativo non resti niente (pacchetti,
-servizi, processi, cartelle, repository) e scrive cosa è rimasto; senza `--nativo` elenca
+all'avvio: lo script lo dice. Con il nativo se ne va anche ciò che sta fuori dalle sue
+cartelle:
+- le righe del cron che entrano in `/etc/openhab*`, `/var/lib/openhab*`, `/usr/share/openhab*`
+  o `/var/log/openhab*` (crontab degli utenti, `/etc/crontab`, `/etc/cron.d`). Senza il
+  nativo fallirebbero a ogni giro, e cron manda l'errore per posta: su un impianto la posta
+  non partiva, e la coda di exim4 ha finito gli inode del disco (Redmine #846). Prima si fa
+  una copia in `/root`, per esempio `/root/crontab-root.prima-della-pulizia`, che si rimette
+  con `sudo crontab -u root /root/crontab-root.prima-della-pulizia`. La prova a vuoto elenca
+  le righe;
+- gli avanzi di frontail (Redmine #608): `/opt/frontail` e i link di npm, se l'unità frontail
+  non c'è più e nessun processo li usa; l'utente e il gruppo `frontail`, se non hanno file
+  né processi; `/usr/lib/node_modules` intera, se nodejs non è installato (anche quando se
+  ne va adesso con `--pacchetti`) e nessun pacchetto ha file lì dentro;
+- il riquadro «openHAB Log Viewer» nella UI di OpenHAB, che punta alla 9001 di frontail: le
+  righe `org.openhab.core.ui.tiles:frontail-link-*` di `openhab/conf/services/runtime.cfg`
+  (copia in `/root/runtime.cfg.prima-della-pulizia`; il file resta di 9001:9001) e le
+  proprietà che OpenHAB ha già salvato, tolte dalla console Karaf. Togliere solo le righe
+  non basta. Se la console non risponde, la pulizia lo dice e stampa il comando completo
+  da lanciare a mano.
+
+Alla fine controlla che del nativo non resti niente (pacchetti,
+servizi, processi, cartelle, repository, righe del cron, avanzi di frontail) e scrive cosa è rimasto; senza `--nativo` elenca
 cosa c'è ancora. Dopo non si torna più al nativo. Sempre con `--nativo`, quando del nativo
 non resta niente, porta a **9001:9001** l'utente e il gruppo `openhab` dell'host: dove c'era
 il nativo sono quelli del pacchetto (per esempio 110:115), mentre il container e le
@@ -1507,6 +1537,13 @@ widget basta mandare a `loads_setup` un comando con i nomi degli item separati d
 virgola, nello stesso ordine (`a1_lineaCondizionatore,a2_forno`): la regola
 ricostruisce l'elenco e accoda i carichi non nominati.
 
+**Carichi NC.** Per la regola un carico acceso (`ON`) è collegato. Dal codice 26.10.3
+`type: NC` vale come `NO`, con una riga di avviso in `HABApp.log` (Redmine #303). Nel
+codice 25.12.x e 26.10.x fino al .2 la regola rispondeva a ogni cambio di stato del
+carico col comando opposto, e il relè commutava all'infinito. Un contatto davvero
+normalmente chiuso si inverte sul collegamento dell'item (un profilo sul link), non
+nella regola.
+
 **Isteresi della termoregolazione.** Una zona chiama il generatore (caldaia in
 inverno, chiller in estate) quando la temperatura passa il setpoint di più di
 `deltaSetpoint` (0,2 °C di default): in inverno sotto setpoint − 0,2. Smette quando
@@ -1518,6 +1555,13 @@ chiama più. Il generatore si accende se almeno una zona chiama. Fino al codice
 valvola chiusa la stanza non arrivava a setpoint + 0,2, e la caldaia restava accesa con
 tutte le valvole chiuse. Dal codice 26.10.1 (release 2026.12.01, Redmine #977) le stanze
 arrivano a setpoint + 0,2 prima di chiudere.
+
+**Cambio di stagione.** Dal codice 26.10.3 (Redmine #515), in riscaldamento si chiudono
+le valvole on/off del freddo (`<termostato>_onoffvalves_cool`), e in raffrescamento
+quelle del caldo. Prima, passando da una stagione all'altra, le valvole dell'altra
+stagione restavano com'erano, anche aperte. Si chiudono solo quelle non già chiuse, e
+mai una valvola che sta in tutti e due i gruppi (impianti con le stesse valvole per
+caldo e freddo).
 
 **Antigelo.** Sotto la temperatura antigelo (`antiFreezeTemp`, 6 °C di default, solo in
 inverno) la zona apre la valvola e, dal codice 26.10.2, **accende la caldaia** (Redmine
@@ -1571,7 +1615,7 @@ diverse e si aggiornano anche separati. Il codice deve girare **sul motore di pr
 su quello nuovo**: il tarball del controller porta a bordo il codice nuovo, e il
 controller lo installa all'avvio anche dove l'immagine è ancora la vecchia, prima che
 qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HABApp
-25.12.0 e 26.10.1, e così il 26.10.2. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple
@@ -1589,6 +1633,14 @@ e a ogni avvio (Redmine #828). Tocca solo la sezione `mqtt`, il significato rest
 uguale, e prima fa una copia in `config.yml.bak-<epoca>`. Una forma che non sa
 convertire (per esempio `- ['#', null]`) la lascia com'è e lo scrive nel log: va
 corretta a mano.
+
+**Errore `function.params` nel log di HABApp.** OpenHAB 5 manda l'evento di un gruppo
+con una funzione senza parametri (SUM, MAX, EQUALITY) senza il campo `params`, e HABApp
+(25.12 e 26.x, ancora nella 26.11.0) lo scarta con un errore di validazione. Un gruppo
+creato mentre HABApp gira entra nel suo registro solo al riavvio dopo; le regole ARFEA
+leggono i gruppi via REST e non ne risentono. Dal codice 26.10.3 i gruppi SUM e MAX
+delle regole ARFEA (`gIrrigation_valves_management`, `<termostato>_analogvalves`) si
+riscrivono solo se sono cambiati: niente più errore a ogni avvio (Redmine #518, #829).
 
 **Log.** `logging.yml` è deployato solo se manca, con livello **WARN**. Se lo
 alzi a DEBUG per diagnosticare un impianto, un riavvio del container non te lo
@@ -1662,6 +1714,13 @@ router. Sulla sua porta USB c'è anche l'ESP32 del dongle: DTR e RTS lo riavvian
 quindi non si usano programmi che le muovono. Via rete invece si usa
 `port: tcp://<IP del dongle>:6638`, e in `arfea.yml` zigbee2mqtt resta senza
 `devices`.
+
+Cambiato il firmware, se il dongle lavora via USB **lo si toglie dalla rete**:
+cavo staccato e wifi spento. In rete la porta 6638 dà il chip Zigbee a chiunque
+sia nella LAN, senza password, e anche la console web resta raggiungibile. Su un
+impianto il dongle è rimasto sul wifi di casa dopo il cambio (Redmine #1135). Se
+deve lavorare via rete, si mette una password alla console web, ma la 6638
+resta aperta a tutta la LAN: dove si può, meglio la USB.
 
 **Ogni impianto ha la sua rete Zigbee** (Redmine #387). Senza `network_key`,
 `pan_id` ed `ext_pan_id` in `configuration.yaml` zigbee2mqtt usa i suoi valori
@@ -1991,6 +2050,9 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
 | POST | `/api/system/import-ui` | Reimporta widget/pages |
 | GET | `/api/system/zigbee-network` | Rete di zigbee2mqtt: predefinita o propria, PAN, dispositivi (la chiave non esce mai) |
 | POST | `/api/system/zigbee-network/new` | Rete Zigbee nuova: i dispositivi vanno riassociati (§6.6) |
+| GET | `/api/system/openhab-boot` | `stuck` vero se OpenHAB è partito senza le sue feature e la REST non risponde (dal 1.9.11, §10.1) |
+| POST | `/api/system/openhab-boot/clear-cache` | Ferma OpenHAB, svuota `userdata/cache` e `userdata/tmp`, lo riavvia; 409 fuori da quel caso |
+| GET | `/api/system/ttyaml1` | Seriale ttyAML1 delle C4 con Armbian: stato, livello, chi la usa (dal 1.9.11, §3) |
 | GET | `/api/openhab/addons` | Stato del pacchetto addon offline (+ avanzamento download) |
 | POST | `/api/openhab/addons/download?force=` | Scarica il pacchetto addon (background) |
 | POST | `/api/backup/run` · GET `/status` · `/list` | Backup (`/list` dà solo l'ultimo) |
@@ -2323,7 +2385,33 @@ Per ogni host segnala:
 - **servizi `openvpn@<nome>` abilitati senza il loro file di config**: ripartono
   all'infinito e riempiono il journal. Si spengono con
   `sudo systemctl disable --now openvpn@<nome>`;
-- sistema fuori supporto e aggiornamenti automatici di serie senza esclusioni.
+- sistema fuori supporto e aggiornamenti automatici di serie senza esclusioni;
+- **inode di `/`** in uso (Redmine #845): sopra l'80% è un problema. Su un impianto li
+  aveva finiti la posta di cron (809.818 file), con 4,7 GB ancora liberi, e apt si è
+  fermato a metà. Il rilievo dà il comando per vedere dove sono:
+  `sudo du --inodes -x -d 3 / 2>/dev/null | sort -n | tail -15`;
+- **posta in coda di exim4** (`/var/spool/exim4/input` e `msglog`): con più di 1000 file
+  o 100 MB è un problema. Di solito sono errori di cron mai consegnati. Il rilievo dà i
+  comandi per contarla (`sudo exim4 -bpc`; `sudo exim4 -bp | grep -c frozen`) e per
+  togliere i messaggi congelati:
+  `sudo exim4 -bp | awk '/frozen/ {print $3}' | sudo xargs -r exim4 -Mrm`;
+- **dpkg lasciato a metà** (Redmine #845): pacchetti non configurati (`dpkg --audit`) o
+  dpkg interrotto (file in `/var/lib/dpkg/updates`). Da lì ogni apt si ferma, anche gli
+  aggiornamenti di sicurezza. Prima si liberano spazio e inode, poi
+  `sudo dpkg --configure -a && sudo dpkg --audit`;
+- **righe del cron che usano l'OpenHAB nativo** (`/etc/openhab*`, `/var/lib/openhab*`,
+  `/usr/share/openhab*`, `/var/log/openhab*`; Redmine #846): tolto il nativo falliscono a
+  ogni giro e mandano la posta dell'errore. Il rilievo dice se la cartella non c'è più;
+- **frontail** (Redmine #608): acceso, perché mostra i log di OpenHAB sulla 9001 senza
+  password; spento, i suoi avanzi (`/opt/frontail`, i link di npm, `/usr/lib/node_modules`
+  senza nodejs, l'utente e il gruppo `frontail`, il riquadro «openHAB Log Viewer» nella UI
+  di OpenHAB).
+
+Righe del cron e avanzi di frontail li toglie `pulizia-post-migrazione.sh --nativo`
+(§4.7, «Pulizia, a impianto confermato in esercizio»). Il rilievo stampa il comando: sulla
+centralina, se il controller vi ha già portato una pulizia che lo fa; se no dal PC, per
+esempio `./script/pulizia-post-migrazione.sh --centralina <alias ssh> --nativo` (prova a
+vuoto), poi lo stesso con `--apply`.
 
 Le correzioni si decidono impianto per impianto: in produzione si avvisa, non si
 tocca. Per due problemi c'è un'azione dello stesso script, con la prova a vuoto
@@ -2578,6 +2666,18 @@ accettano SSH solo con la chiave, e le chiavi stanno sul PC.
   normale e fa l'aggiornamento nuovo appena finisce il primo (Redmine #811).
   Fra due pubblicazioni del controller, aspetta che la flotta abbia finito la
   prima.
+- **OpenHAB non risponde dopo un cambio di versione o una migrazione, e un riavvio
+  non lo sistema** (container `unhealthy`, porta 8080 chiusa, nella console Karaf
+  solo le feature di base) → al primo avvio con la cache vuota Karaf 4.4.11 può
+  perdere il repository delle feature di OpenHAB e segnare l'avvio come fatto
+  (Redmine #607). Il segno è in `userdata/cache/org.eclipse.osgi/<n>/data/state.json`:
+  `bootDone` vero e nessun repository `org.openhab.distro/distro`. Dal controller
+  1.9.11 la Web UI lo dice in *Stato* con il pulsante **Svuota la cache e riavvia
+  OpenHAB** (`POST /api/system/openhab-boot/clear-cache`, che rifiuta con 409 se
+  OpenHAB non è in quel caso), e il controllo di OpenHAB non lo riavvia invano. A
+  mano: `docker stop openhab`, cancellare `/opt/docker_store/openhab/userdata/cache` e
+  `/opt/docker_store/openhab/userdata/tmp`, `docker start openhab`; la REST torna in
+  un paio di minuti. Di norma cache e tmp non si toccano mai (#277).
 - **Upgrade fallito** → lo stato riporta l'errore, i tag immagine vengono
   ripristinati e resta un backup: `POST /api/backup/restore?backup_name=...`.
 - **L'upgrade "torna indietro" da solo (downgrade)** → risolto dalla 1.4.0. Prima,
@@ -2681,7 +2781,23 @@ accettano SSH solo con la chiave, e le chiavi stanno sul PC.
     ufficiali non caricati, regole JS ARFEA assenti) → un riavvio, poi HABApp. Al
     massimo uno ogni 6 ore, mai fuori da backup e aggiornamenti, e se gli stessi
     sintomi restano dopo il riavvio non si riprova: nel log «il riavvio non ha
-    risolto», da guardare a mano;
+    risolto», da guardare a mano. Dal 1.9.11 un giro che non riesce a guardare tutto
+    (REST lenta mentre Karaf ricarica i bundle, token rifiutato) non azzera più i 9
+    minuti, e il numero di thing non conta: su un impianto il riavvio era arrivato due
+    ore dopo il kar invece che dopo un quarto d'ora (#376). Il log dice quando vede un
+    sintomo («riavvio se resta per 9 minuti») e perché non riavvia;
+  - OpenHAB partito **senza le sue funzioni** (REST mai su, e nello `state.json` di
+    Karaf `bootDone` vero senza il repository `openhab-distro`) → niente riavvio, che
+    non serve: avviso nella Web UI con il pulsante «Svuota la cache e riavvia
+    OpenHAB», dal 1.9.11 (#607). Vedi [§10.1](#101-aggiornamenti--controller);
+  - servizio acceso il cui avvio è fallito (HABApp che aspettava un OpenHAB lento al
+    primo avvio dopo una migrazione) → si riprova ogni 5 minuti, dal 1.9.11 (#267). Un
+    servizio fermato dall'API o spento non riparte;
+  - token di HABApp che OpenHAB non conosce («Unknown API token», per esempio coniato
+    col disco pieno) → token nuovo al posto del vecchio in `config.yml` (il resto del
+    file non cambia) e HABApp ricreato, dal 1.9.11 (#285). Il controllo è ogni 30
+    minuti, vuole due 401 a un minuto di distanza, e al massimo un token nuovo ogni 6
+    ore;
   - LAN col cavo collegato, in DHCP ma senza indirizzo da 5 minuti → profilo di
     NetworkManager riattivato, al massimo ogni mezz'ora, dal 1.8.26 (#537). Questa non
     aspetta l'avvio: la guarda il watchdog della rete, anche senza wifi
@@ -2689,7 +2805,11 @@ accettano SSH solo con la chiave, e le chiavi stanno sul PC.
 
   Cosa ha fatto: `curl -H "X-API-Key: $K" localhost:8888/api/system/repairs` (ultime 50) e nel log del
   controller le righe «Riparazione automatica». Il pacchetto addon dal 1.8.14 parte 10
-  minuti dopo l'avvio e vuole 1 GB libero oltre al doppio del kar (#323).
+  minuti dopo l'avvio e vuole 1 GB libero oltre al doppio del kar (#323). Se in quei
+  10 minuti cambia la versione di OpenHAB (una release applicata subito dopo un
+  aggiornamento del controller) l'attesa riparte e si scarica il kar della versione
+  nuova; fino al 1.9.10 non si scaricava niente fino al controllo orario (#402). Il
+  pulsante della Web UI chiude l'attesa e scarica subito.
 - **OpenHAB non comunica col controller** →
   `docker exec openhab grep ARFEA /openhab/userdata/logs/openhab.log`.
 - **Modifiche a `arfea.yml` ignorate** → hai fatto un `restart` invece di un

@@ -2,6 +2,7 @@ import logging
 log = logging.getLogger('HABApp')
 
 import HABApp
+from system.utils import create_group
 
 class States(HABApp.Rule):
     def __init__(self):
@@ -153,7 +154,8 @@ class THUtils(HABApp.Rule):
 
         if createType == "analogvalvesGroup":
             #Equipment_Valve: 'OpenLevel' e' una Property e da sola non e' un tag valido
-            self.openhab.create_item('Group', itemName, label=f'{label}', category='sani_valve_50', tags=['Valve'], groups=groupName, group_type='Number', group_function='MAX')
+            #create_group: un gruppo MAX riscritto a ogni avvio lascia un errore nel log di HABApp (Redmine #518)
+            create_group(self.openhab, itemName, label=f'{label}', category='sani_valve_50', tags=['Valve'], groups=groupName, group_type='Number', group_function='MAX')
             self.openhab.set_metadata(itemName, "stateDescription", "displayState", {'pattern': '%d %%'})
 
         if createType == "analogvalve":

@@ -548,6 +548,71 @@ def lan_address(cfg) -> tuple[str, list[str]]:
     return "", [c for _, c in real]
 
 
+def openhab_boot_without_features(data: Path) -> bool:
+    """OpenHAB partito senza le sue feature (Redmine #607).
+
+    Al primo avvio con la cache vuota Karaf 4.4.11 puo' perdere il repository
+    delle feature di OpenHAB (corsa nel gestore degli URL mvn:). Salta
+    openhab-runtime-base e openhab-runtime-ui senza errore e segna l'avvio come
+    fatto: REST mai su, e un riavvio non ripara, perche' lo stato e' nella
+    cache. Il segno: in userdata/cache/org.eclipse.osgi/<n>/data/state.json
+    bootDone vero e nessun repository org.openhab.distro/distro."""
+    cache = data / "openhab" / "userdata" / "cache" / "org.eclipse.osgi"
+    for f in sorted(cache.glob("*/data/state.json")):
+        try:
+            st = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(st, dict) or "bootDone" not in st:
+            continue
+        repos = st.get("repositories") or []
+        return st.get("bootDone") is True and not any(
+            "org.openhab.distro/distro/" in str(r) for r in repos)
+    return False
+
+
+def clear_openhab_cache(cfg, docker) -> tuple[bool, str]:
+    """Ferma OpenHAB, svuota userdata/cache e userdata/tmp, lo riavvia: il
+    rimedio di #607. Solo su richiesta (pulsante della Web UI), e solo nel caso
+    di openhab_boot_without_features: di norma cache e tmp non si toccano mai,
+    perche' Karaf reinstalla tutti i bundle (Redmine #277)."""
+    data = Path(cfg.config.controller.data_path)
+    if not openhab_boot_without_features(data):
+        return False, ("OpenHAB non e' nel caso dell'avvio senza feature: la cache "
+                       "non si svuota (Karaf reinstallerebbe tutti i bundle)")
+    container = docker.container_of("openhab")
+    if container is None:
+        return False, "container di OpenHAB non trovato"
+    userdata = data / "openhab" / "userdata"
+    with docker._svc_lock("openhab"):
+        container.stop(timeout=60)
+        for name in ("cache", "tmp"):
+            d = userdata / name
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir(exist_ok=True)
+            os.chown(d, 9001, 9001)
+        container.start()
+    record(cfg, "openhab", "avvio senza le feature di OpenHAB: cache e tmp svuotate su "
+           "richiesta, OpenHAB riavviato")
+    return True, ("Cache e tmp di OpenHAB svuotate, OpenHAB riavviato: la REST "
+                  "torna in qualche minuto")
+
+
+def _symptom_key(symptom: str) -> str:
+    """Il sintomo senza il numero di thing: «binding mqtt non caricato (24
+    thing)» e «(23 thing)» sono lo stesso guasto (Redmine #376)."""
+    return re.sub(r" \(\d+ thing\)$", "", symptom)
+
+
+def _symptom_kind(key: str) -> str:
+    """Da quale controllo viene un sintomo: "binding", "regole" o "rest"."""
+    if key.startswith("binding "):
+        return "binding"
+    if key.startswith("regole di "):
+        return "regole"
+    return "rest"
+
+
 class OpenHABWatch:
     """Controlli su OpenHAB, al primo avvio utile e poi ogni 5 minuti."""
 
@@ -559,7 +624,9 @@ class OpenHABWatch:
         self.rest_ready = rest_ready
         self.busy = busy            # motivo per non toccare nulla ("" = libero)
         self.legacy_rule_active = legacy_rule_active    # aasystem/arfea.py puo' ancora girare
-        self._seen: dict[str, float] = {}
+        self._seen: dict[str, float] = {}       # chiave del sintomo -> primo giro in cui c'era
+        self._seen_msg: dict[str, str] = {}     # chiave del sintomo -> ultimo testo
+        self._told = ""                         # ultima attesa scritta nel log
         self._ffmpeg_done = False
         self._aggregators_done = False
 
@@ -594,10 +661,12 @@ class OpenHABWatch:
     def run_once(self) -> None:
         if self.busy():
             self._seen.clear()
+            self._seen_msg = {}
             return
         uptime = self._uptime()
         if uptime < _SETTLE_SECONDS:
             self._seen.clear()
+            self._seen_msg = {}
             return
         if self.rest_ready():
             self._primary_address()
@@ -619,10 +688,15 @@ class OpenHABWatch:
 
     # -- OpenHAB bloccato -----------------------------------------------------
 
-    def _symptoms(self, things: list[dict] | None) -> list[str]:
+    def _symptoms(self, things: list[dict] | None) -> tuple[list[str], set[str]]:
+        """(sintomi, cosa non si e' potuto guardare: "binding" se /rest/things
+        e' fallita, "regole" se una regola non risponde ne' 200 ne' 404, per
+        esempio col token rifiutato mentre Karaf ricarica i bundle; tutti e due
+        con la REST giu')."""
         if not self.rest_ready():
-            return ["la REST non risponde"]
+            return ["la REST non risponde"], {"binding", "regole"}
         found: list[str] = []
+        unseen: set[str] = set() if things is not None else {"binding"}
         if things is not None:
             available = self._available_bindings()
             missing: dict[str, int] = {}
@@ -640,7 +714,9 @@ class OpenHABWatch:
                 code, _ = self.rest("GET", f"/rest/rules/{uid}")
                 if code == "404":
                     found.append(f"regole di {fname} non caricate")
-        return found
+                elif code != "200":
+                    unseen.add("regole")
+        return found, unseen
 
     def _available_bindings(self) -> set[str] | None:
         """Binding che OpenHAB sa installare (pacchetto addon a bordo o
@@ -659,12 +735,27 @@ class OpenHABWatch:
         HANDLER_MISSING_ERROR per un'ora), regole JS ARFEA non caricate
         («Failed to get any services»). Ogni volta un riavvio ha risolto."""
         now = time.time()
-        symptoms = self._symptoms(things)
-        self._seen = {s: self._seen.get(s, now) for s in symptoms}
-        lasting = sorted(s for s, t0 in self._seen.items() if now - t0 >= _PERSIST_SECONDS)
+        symptoms, unseen = self._symptoms(things)
+        current = {_symptom_key(s): s for s in symptoms}
+        # Un giro che non ha potuto guardare tutto non dice che i sintomi gia'
+        # visti sono spariti: restano col loro orario. Prima ogni giro cosi'
+        # (REST lenta mentre Karaf ricarica i bundle, token rifiutato) azzerava
+        # i 9 minuti, e su un impianto il riavvio e' arrivato dopo due ore invece
+        # che dopo 15 minuti (Redmine #376). Anche il numero di thing nel testo
+        # non conta: la chiave e' il binding.
+        for key, msg in self._seen_msg.items():
+            if _symptom_kind(key) in unseen:
+                current.setdefault(key, msg)
+        for key in current.keys() - self._seen.keys():
+            logger.info("Riparazioni OpenHAB: %s (riavvio se resta per %d minuti)",
+                        current[key], _PERSIST_SECONDS // 60)
+        self._seen = {k: self._seen.get(k, now) for k in current}
+        self._seen_msg = current
+        lasting = sorted(current[k] for k, t0 in self._seen.items() if now - t0 >= _PERSIST_SECONDS)
         state = _load_state(self.cfg)
         last = state.get("openhab_restart") or {}
-        if not symptoms:
+        if not current:
+            self._told = ""
             if last.get("unresolved"):
                 last["unresolved"] = []
                 state["openhab_restart"] = last
@@ -674,7 +765,9 @@ class OpenHABWatch:
             return
         # Gia' visti dopo un riavvio fatto per loro: il riavvio non li risolve
         # (binding tolto apposta, thing di un addon non ufficiale). Niente loop.
-        if set(lasting) <= set(last.get("unresolved", [])):
+        if ({_symptom_key(s) for s in lasting}
+                <= {_symptom_key(s) for s in last.get("unresolved", [])}):
+            self._tell("gia' visti dopo il riavvio di prima, non riprovo", lasting)
             return
         if now - float(last.get("at", 0)) < _RESTART_GAP:
             # Sintomi rimasti dopo il riavvio di poco fa: da qui in poi si ignorano.
@@ -684,17 +777,38 @@ class OpenHABWatch:
                 _save_state(self.cfg, state)
                 logger.warning("Riparazioni OpenHAB: il riavvio non ha risolto (%s): "
                                "non riprovo, va guardato a mano", "; ".join(lasting))
+            else:
+                self._tell("ultimo riavvio meno di 6 ore fa", lasting)
             return
         reason = self.busy()
         if reason:
+            self._tell(reason, lasting)
+            return
+        if openhab_boot_without_features(Path(self.cfg.config.controller.data_path)):
+            # Un riavvio non basta (Redmine #607): serve svuotare la cache, e lo
+            # decide chi guarda l'impianto, dal pulsante della Web UI.
+            if self._told != "senza feature":
+                self._told = "senza feature"
+                logger.warning("Riparazioni OpenHAB: OpenHAB e' partito senza le sue feature "
+                               "(bootDone senza il repository openhab-distro, Redmine #607): "
+                               "un riavvio non basta, serve svuotare la cache dalla Web UI")
             return
         record(self.cfg, "openhab", f"OpenHAB bloccato ({'; '.join(lasting)}): lo riavvio")
         state = _load_state(self.cfg)
         state["openhab_restart"] = {"at": now, "symptoms": lasting, "unresolved": []}
         _save_state(self.cfg, state)
         self._seen.clear()
+        self._seen_msg = {}
+        self._told = ""
         self.docker.restart_service("openhab")
         self._after_openhab_restart()
+
+    def _tell(self, why: str, lasting: list[str]) -> None:
+        """Perche' non si riavvia, nel log una volta sola: prima non si sapeva
+        dove il controllo si fosse fermato (Redmine #376)."""
+        if why != self._told:
+            self._told = why
+            logger.info("Riparazioni OpenHAB: non riavvio (%s): %s", why, "; ".join(lasting))
 
     def _after_openhab_restart(self) -> None:
         """Riavviato OpenHAB, HABApp perde la sincronizzazione dei thing e va

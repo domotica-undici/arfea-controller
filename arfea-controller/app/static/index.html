@@ -235,6 +235,13 @@
             <h2>Da guardare</h2>
             <div id="alertsList"></div>
           </div>
+          <div class="card span-2" id="ohBootCard" style="display:none">
+            <h2>OpenHAB partito senza le sue funzioni</h2>
+            <div class="status-bar status-failed">OpenHAB è acceso ma non risponde: al primo avvio Karaf non ha caricato le funzioni di OpenHAB. Un riavvio non basta.</div>
+            <p class="hint">Il rimedio è svuotare la cache di OpenHAB (<code>userdata/cache</code> e <code>userdata/tmp</code>) e riavviarlo: al nuovo avvio Karaf reinstalla tutto, e OpenHAB torna in qualche minuto. I dati dell'impianto non si toccano.</p>
+            <div id="ohBootProgress"></div>
+            <button class="btn btn-blue btn-block" id="btnOhBoot" onclick="clearOpenhabCache()">Svuota la cache e riavvia OpenHAB</button>
+          </div>
           <div class="card">
             <h2>Servizi</h2>
             <p class="card-sub">Stato dei container. Tocca un servizio per avviarlo, riavviarlo, ricrearlo, accenderlo o spegnerlo, o per leggerne il log.</p>
@@ -286,6 +293,7 @@
             <p class="hint">Sorgente = porta host (i nomi <code>by-id</code> restano uguali ai riavvii). Target = come la vede il servizio (es. <code>/dev/ttyUSB0</code> per Modbus, <code>/dev/zwave</code>, <code>/dev/zigbee</code>).</p>
             <div id="devProgress"></div>
             <button class="btn btn-green btn-block" id="btnSaveDevices" onclick="saveDevices()">Salva e applica</button>
+            <div id="ttyaml1Status" class="status-bar status-idle" style="display:none; margin-top:12px"></div>
           </div>
           <div class="card" id="zigbeeNetCard" style="display:none">
             <h2>Rete Zigbee</h2>
@@ -649,7 +657,9 @@ function refreshAll() {
   refreshServices();
   refreshDeviceServices();
   refreshSerialWarnings();
+  refreshTtyAml1();
   refreshZigbeeNetwork();
+  refreshOpenhabBoot();
   refreshHabapp();
   refreshNetwork();
   refreshSystem();
@@ -1713,12 +1723,65 @@ function refreshSerialWarnings() {
   }).catch(function() { /* controller senza l'endpoint: nessun avviso */ });
 }
 
+// ttyAML1 delle ODROID-C4 con Armbian (Redmine #539): l'overlay messo nella
+// cartella del kernel sparisce col primo apt upgrade (#397). Il controller lo
+// dice prima del guasto; la correzione si lancia dal PC (ripara-ttyaml1.sh).
+function refreshTtyAml1() {
+  apiGet('/system/ttyaml1').then(function(st) {
+    var el = document.getElementById('ttyaml1Status');
+    var show = !!(st && st.applies);
+    el.style.display = show ? '' : 'none';
+    setAlert('ttyaml1', show && st.level ? st.level : null, esc((st && st.message) || ''), 'impianto');
+    if (!show) return;
+    el.className = 'status-bar ' + (st.level === 'err' ? 'status-failed' : st.level === 'warn' ? 'status-running'
+      : /a posto/.test(st.state || '') ? 'status-completed' : 'status-idle');
+    var who = (st.used_by && st.used_by.length) ? ' Usata da: ' + esc(st.used_by.join(', ')) + '.' : ' Nessun servizio la usa.';
+    el.innerHTML = '<b>ttyAML1</b> (pin 8 e 10 della C4): ' + esc(st.message || st.state) +
+      (st.message ? '' : '.' + who);
+  }).catch(function() { /* controller senza l'endpoint: nessun avviso */ });
+}
+
 function useStableDevice(i) {
   var svc = document.getElementById('devService').value;
   var w = serialWarnings.filter(function(x) { return x.service === svc && x.mapping === devList[i]; })[0];
   if (!w) return;
   devList[i] = w.suggested;
   renderDevices();
+}
+
+// ── OpenHAB partito senza le sue feature ──────────────────
+
+// Al primo avvio con la cache vuota Karaf puo' saltare le feature di OpenHAB e
+// segnare l'avvio come fatto: REST mai su, e un riavvio non ripara (Redmine
+// #607). Il controller lo riconosce e lo dice; la cache la svuota chi guarda
+// l'impianto, da qui.
+function refreshOpenhabBoot() {
+  apiGet('/system/openhab-boot').then(function(st) {
+    var stuck = !!(st && st.stuck);
+    document.getElementById('ohBootCard').style.display = stuck ? '' : 'none';
+    setAlert('ohboot', stuck ? 'err' : null,
+      'OpenHAB è partito senza le sue funzioni: serve svuotare la cache', 'stato');
+  }).catch(function() { /* controller senza l'endpoint: nessun avviso */ });
+}
+
+function clearOpenhabCache() {
+  if (!confirm('Svuotare la cache di OpenHAB e riavviarlo?\n\nOpenHAB si ferma e al nuovo ' +
+      'avvio reinstalla tutte le sue parti: qualche minuto. Configurazione, item e regole restano.')) return;
+  var btn = document.getElementById('btnOhBoot');
+  btn.disabled = true;
+  setProgress('ohBootProgress', 40, 'running');
+  apiPost('/system/openhab-boot/clear-cache').then(function(r) {
+    setProgress('ohBootProgress', 100, r.success ? 'completed' : 'failed');
+    alert(r.message || 'Errore');
+  }).catch(function(e) {
+    setProgress('ohBootProgress', 100, 'failed');
+    alert('Errore: ' + e.message);
+  }).finally(function() {
+    btn.disabled = false;
+    setTimeout(function() { clearProgress('ohBootProgress'); }, 1500);
+    refreshOpenhabBoot();
+    refreshServices();
+  });
 }
 
 // ── Rete Zigbee ───────────────────────────────────────────

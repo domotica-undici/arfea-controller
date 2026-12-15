@@ -78,6 +78,7 @@ class AddonsKarManager:
         self._total = 0
         self._error = ""
         self._waiting_until = 0.0
+        self._wake = threading.Event()      # sveglia il download che aspetta
         self._watch: Optional[threading.Thread] = None
 
     def start_watch(self, interval: int = _WATCH_SECONDS) -> None:
@@ -216,6 +217,19 @@ class AddonsKarManager:
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
+                if self._waiting_until > 0:
+                    # Il download aspetta ancora. La versione la rilegge allo
+                    # scadere (Redmine #402); qui si sposta solo l'attesa: il
+                    # pulsante la chiude subito, una recreate di openhab la fa
+                    # ripartire da capo, perche' OpenHAB riparte adesso.
+                    if force:
+                        self._waiting_until = time.time()
+                        self._wake.set()
+                        return (True, f"Scaricamento del pacchetto addon {version} avviato "
+                                      f"(~600 MB, prosegue in background)")
+                    self._waiting_until = time.time() + _SETTLE_SECONDS
+                    return (True, f"Scaricamento del pacchetto addon {version} fra "
+                                  f"{_SETTLE_SECONDS // 60} minuti (~600 MB, in background)")
                 return (True, "Download del pacchetto addon gia' in corso")
             self._downloaded = 0
             self._total = 0
@@ -236,10 +250,23 @@ class AddonsKarManager:
 
     def _download(self, version: str, delay: int = 0) -> None:
         if delay:
+            # ensure() puo' spostare _waiting_until mentre si aspetta: si
+            # ricontrolla a ogni risveglio invece di dormire tutto d'un fiato.
+            self._wake.clear()
             self._waiting_until = time.time() + delay
-            time.sleep(delay)
+            while True:
+                left = self._waiting_until - time.time()
+                if left <= 0:
+                    break
+                self._wake.wait(min(left, 15))
+                self._wake.clear()
             self._waiting_until = 0.0
-            if self.kar_path(version).is_file() or version != self.wanted_version():
+            # La versione si rilegge adesso. Una release applicata durante
+            # l'attesa cambia OpenHAB: prima qui si tornava indietro senza
+            # scaricare, e il kar della versione nuova mancava fino al controllo
+            # orario (Redmine #402).
+            version = self.wanted_version()
+            if not version or self.kar_path(version).is_file():
                 return
         url = self._url(version)
         dest = self.kar_path(version)

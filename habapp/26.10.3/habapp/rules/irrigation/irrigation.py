@@ -38,7 +38,8 @@ class Irrigation(HABApp.Rule):
         self.utils.set_stateDescription_metadata(itemName,"%s")
 
         itemName="gIrrigation_valves_management"
-        self.openhab.create_item("Group", itemName, label='Gestione valvole irrigazione', category=None, tags=None, group_type='Number', group_function='SUM', group_function_params=None)
+        #create_group: un gruppo SUM riscritto a ogni avvio lascia un errore nel log di HABApp (Redmine #829)
+        self.utils.create_group(itemName, label='Gestione valvole irrigazione', category=None, tags=None, group_type='Number', group_function='SUM', group_function_params=None)
         #self.openhab.create_item("Group", itemName, label='Gestione valvole irrigazione', group_type='Number')
         self.openhab.post_update(itemName, "0")
         self.utils.set_stateDescription_metadata(itemName,"%d")

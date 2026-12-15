@@ -898,6 +898,10 @@ class Thermostat(HABApp.Rule):
                 if self._hasOnoffvalves_heat: self.utils.sendCommandToItem(str(f'{self.name}_onoffvalves_heat'), newState)
                 return
 
+            #le valvole dell'altro modo si chiudono: passando da riscaldamento a raffrescamento
+            #(o al contrario) restavano com'erano, anche aperte (Redmine #515)
+            self.close_other_valves(valveType)
+
             if self.internalState == self.states.internalStates()["OFF"]:
                 newState = 'OFF'
                 #if self._hasOnoffvalves_cool and newState != currentCoolGroupState: self.utils.sendCommandToItem(str(f'{self.name}_onoffvalves_cool'), newState)
@@ -937,6 +941,23 @@ class Thermostat(HABApp.Rule):
                 valves = self.openhab.get_item(str(f'{self.name}_onoffvalves_{valveType}')).members
                 for valve in valves:
                     self.utils.sendCommandToItem(valve.name, newState)
+
+    def close_other_valves(self, valveType):
+        """Chiude le valvole on/off del modo che non e' in corso (Redmine #515).
+        Solo quelle non gia' chiuse, per non mandare un comando a ogni giro, e mai una
+        valvola che sta anche nel gruppo del modo in corso (impianti con le stesse
+        valvole per caldo e freddo): la comanda gia' set_onoffValves."""
+        other = 'cool' if valveType == 'heat' else 'heat'
+        has_other = self._hasOnoffvalves_cool if other == 'cool' else self._hasOnoffvalves_heat
+        if not has_other:
+            return
+        has_mine = self._hasOnoffvalves_cool if valveType == 'cool' else self._hasOnoffvalves_heat
+        mine = set()
+        if has_mine:
+            mine = {v.name for v in self.openhab.get_item(str(f'{self.name}_onoffvalves_{valveType}')).members}
+        for valve in self.openhab.get_item(str(f'{self.name}_onoffvalves_{other}')).members:
+            if valve.name not in mine and valve.state != 'OFF':
+                self.utils.sendCommandToItem(valve.name, 'OFF')
 
     """
         Actuate analog valves

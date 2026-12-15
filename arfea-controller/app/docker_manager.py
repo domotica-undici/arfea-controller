@@ -73,6 +73,10 @@ class DockerManager:
         # tag delle release sono esatti, e ogni domanda al registro conta come
         # un pull nei limiti di Docker Hub.
         self._platform_cache: dict[str, Optional[bool]] = {}
+        # Servizi il cui ultimo avvio e' fallito, col motivo: li riprova il giro
+        # di recupero (Redmine #267). Un avvio riuscito o uno stop li toglie, cosi'
+        # un servizio fermato apposta non riparte da solo.
+        self.failed_starts: dict[str, str] = {}
 
     def _svc_lock(self, name: str) -> threading.RLock:
         with self._svc_locks_guard:
@@ -175,7 +179,12 @@ class DockerManager:
 
     def create_and_start(self, name: str) -> OperationResponse:
         with self._svc_lock(name):
-            return self._create_and_start(name)
+            res = self._create_and_start(name)
+        if res.success:
+            self.failed_starts.pop(name, None)
+        else:
+            self.failed_starts[name] = res.message
+        return res
 
     def _create_and_start(self, name: str) -> OperationResponse:
         services = self.cfg.config.services
@@ -380,6 +389,7 @@ class DockerManager:
             logger.warning("mosquitto: persistenza non aggiunta a %s: %s", conf, exc)
 
     def stop_service(self, name: str) -> OperationResponse:
+        self.failed_starts.pop(name, None)
         with self._svc_lock(name):
             return self._stop_service(name)
 

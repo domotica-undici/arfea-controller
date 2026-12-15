@@ -32,10 +32,11 @@ from .habapp_manager import HABAppManager, last_provision as habapp_last_provisi
 from .host_network import HostNetworkManager, ap_lan_conflict
 from .lan_guard import LanGuard
 from .release_manager import ReleaseManager
-from . import heal, ota_install, ota_signature, semantic_cards
+from . import heal, ota_install, ota_signature, semantic_cards, ttyaml1
 from .vpn_cert import VpnCertWatch
 from .models import (
     AccessPointUpdate,
+    ContainerState,
     AddonsKarStatus,
     BackupConfigUpdate,
     BackupState,
@@ -682,7 +683,27 @@ logger = logging.getLogger(__name__)
 #          servizi spenti (#1132). GET /api/services/{n}/logs, solo con la
 #          chiave completa. Template di zigbee2mqtt con baudrate 115200 e
 #          rtscts false scritti (#1133).
-VERSION = "1.9.10"
+#   1.9.11 Giro di recupero ogni 5 minuti: un servizio acceso il cui avvio e'
+#          fallito (HABApp che aspettava un OpenHAB lento) si riprova, uno
+#          fermato a mano no (#267); ogni 30 minuti il token di HABApp si prova
+#          su OpenHAB, e se lo rifiuta due volte se ne conia uno nuovo, che va in
+#          config.yml al posto del vecchio, e HABApp si ricrea (#285).
+#          Controllo di OpenHAB bloccato: un giro che non vede tutto (REST lenta,
+#          token rifiutato) non azzera piu' i 9 minuti, e il numero di thing non
+#          conta: su un impianto il riavvio era arrivato dopo due ore (#376).
+#          OpenHAB partito senza le sue feature (bootDone senza openhab-distro
+#          nello state.json di Karaf): niente riavvio inutile, avviso nella Web
+#          UI e pulsante che svuota cache e tmp (#607). Kar degli addon: la
+#          versione si rilegge a fine attesa, e una recreate di openhab fa
+#          ripartire l'attesa (#402). ttyAML1 delle C4 con Armbian: avviso
+#          quando manca o sparira' col prossimo kernel, GET /api/system/ttyaml1
+#          (#539). A bordo il codice HABApp 26.10.3 (#303, #515, #518, #829).
+#          pulizia-post-migrazione.sh: --nativo toglie anche le righe del cron
+#          che usano il nativo e gli avanzi di frontail, riquadro della UI
+#          compreso, e segnala la posta in coda di exim4 (#846, #608). Il
+#          rilievo di sicurezza-host.sh guarda inode, exim4, dpkg a meta', cron
+#          e frontail (#845).
+VERSION = "1.9.11"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -834,8 +855,14 @@ async def lifespan(app: FastAPI):
     # Controlli su OpenHAB ogni 5 minuti: indirizzo primario, ffmpeg per
     # ipcamera, OpenHAB bloccato dopo il pacchetto addon (Redmine #335), tag
     # della vecchia aasystem/arfea.py sui gruppi aggregatori (#519).
-    heal.OpenHABWatch(config_manager, docker_manager, _oh_rest_auth, _oh_rest_ready,
-                      _maintenance_busy, habapp_manager.legacy_arfea_rule_active).start()
+    global _openhab_watch
+    _openhab_watch = heal.OpenHABWatch(config_manager, docker_manager, _oh_rest_auth, _oh_rest_ready,
+                                       _maintenance_busy, habapp_manager.legacy_arfea_rule_active)
+    _openhab_watch.start()
+
+    # Servizi accesi il cui avvio e' fallito, e token di HABApp che OpenHAB non
+    # conosce: si riprovano in background (Redmine #267, #285).
+    threading.Thread(target=_recovery_loop, name="recupero", daemon=True).start()
 
     # Rete: password dell'AP al primo avvio e watchdog wifi/access point. Il
     # watchdog parte anche se NetworkManager non c'e' (lo segnala nello stato):
@@ -860,6 +887,13 @@ def _startup_background() -> None:
         _fix_openhab_conf_owner()
     except Exception as exc:
         logger.warning("Controllo owner di openhab/conf fallito: %s", exc)
+    # ttyAML1 delle C4 con Armbian (Redmine #539): si avvisa, /boot non si tocca.
+    try:
+        st = ttyaml1.check(config_manager)
+        if st.get("level"):
+            logger.warning("ttyAML1: %s", st["message"])
+    except Exception as exc:
+        logger.warning("Controllo di ttyAML1 fallito: %s", exc)
     _ensure_openhab_key_file()
     _maybe_import_ui()
     _heal_habapp()
@@ -964,6 +998,101 @@ def _heal_habapp() -> None:
     logger.info("HABApp: config riparata, ricreo il container")
     res = docker_manager.recreate_service("habapp")
     logger.info("HABApp: %s", res.message)
+
+
+# Giro di recupero: ogni 5 minuti i servizi il cui avvio e' fallito, ogni 30 il
+# token di HABApp. Il primo giro aspetta: all'avvio ci pensano gia'
+# start_all_enabled e _heal_habapp.
+_RECOVERY_INTERVAL = 300
+_HABAPP_TOKEN_INTERVAL = 1800
+# Al massimo un token nuovo per HABApp ogni 6 ore: se OpenHAB perde anche
+# quello (disco ancora pieno), non si conia un token a ogni giro.
+_HABAPP_TOKEN_GAP = 6 * 3600
+_habapp_token_fixed_at = 0.0
+
+
+def _recovery_loop() -> None:
+    time.sleep(_RECOVERY_INTERVAL)
+    last_token_check = 0.0
+    while True:
+        try:
+            _retry_failed_starts()
+        except Exception as exc:
+            logger.warning("Recupero dei servizi fallito: %s", exc)
+        if time.monotonic() - last_token_check >= _HABAPP_TOKEN_INTERVAL:
+            last_token_check = time.monotonic()
+            try:
+                _check_habapp_token()
+            except Exception as exc:
+                logger.warning("HABApp: controllo del token fallito: %s", exc)
+        time.sleep(_RECOVERY_INTERVAL)
+
+
+def _retry_failed_starts() -> None:
+    """Riprova i servizi accesi il cui avvio e' fallito (Redmine #267).
+
+    Al primo avvio dopo una migrazione OpenHAB ci ha messo piu' dei 180 s che
+    HABApp aspetta, e HABApp e' rimasto fermo finche' qualcuno non ha toccato
+    la Web UI. Si riprovano solo i servizi che il controller ha provato ad
+    avviare senza riuscirci: uno fermato a mano, o spento, non riparte.
+    """
+    failed = dict(docker_manager.failed_starts)
+    if not failed or _maintenance_busy():
+        return
+    enabled = config_manager.resolve_effective_enabled()
+    for name in failed:
+        if not enabled.get(name):
+            docker_manager.failed_starts.pop(name, None)
+    for name in config_manager.get_startup_order():
+        if name not in docker_manager.failed_starts:
+            continue
+        status = docker_manager.get_service_status(name)
+        if status.state == ContainerState.RUNNING:
+            docker_manager.failed_starts.pop(name, None)
+            continue
+        res = docker_manager.create_and_start(name)
+        if res.success:
+            heal.record(config_manager, name, f"avviato al nuovo tentativo (prima: {failed[name]})")
+        else:
+            logger.info("Recupero: '%s' ancora non avviato: %s", name, res.message)
+
+
+def _check_habapp_token() -> None:
+    """HABApp con un token che OpenHAB non conosce (Redmine #285).
+
+    Su un impianto il token e' stato coniato col disco pieno: OpenHAB non l'ha
+    salvato, e da li' ha risposto «Unknown API token» a ogni richiesta di
+    HABApp (termoregolazione ferma). _heal_habapp ripara solo il config.yml
+    senza token. Qui si prova il token: due 401 a un minuto di distanza, con la
+    REST su, e si conia un token nuovo, che va in config.yml al posto del
+    vecchio; poi HABApp si ricrea, perche' legge config.yml solo all'avvio.
+    """
+    global _habapp_token_fixed_at
+    if _maintenance_busy() or not config_manager.resolve_effective_enabled().get("habapp"):
+        return
+    token = habapp_manager.current_token()
+    if not token:
+        return
+    for attempt in range(2):
+        if attempt:
+            time.sleep(60)
+        if not _oh_rest_ready():
+            return
+        code, _ = _oh_rest("GET", "/rest/auth/apitokens", token)
+        if code != "401":
+            return
+    if time.time() - _habapp_token_fixed_at < _HABAPP_TOKEN_GAP:
+        logger.warning("HABApp: OpenHAB rifiuta anche il token coniato da poco: "
+                       "non ne conio un altro, va guardato a mano (spazio su disco?)")
+        return
+    _habapp_token_fixed_at = time.time()
+    ok, msg = habapp_manager.replace_token()
+    if not ok:
+        logger.warning("HABApp: OpenHAB rifiuta il token, non sostituito: %s", msg)
+        return
+    heal.record(config_manager, "habapp", "token che OpenHAB non conosce: sostituito con uno nuovo")
+    res = docker_manager.recreate_service("habapp")
+    logger.info("HABApp: token sostituito, %s", res.message)
 
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -1284,6 +1413,49 @@ def zigbee_network_new():
     if not ok:
         raise HTTPException(409, msg)
     return OperationResponse(success=True, message=msg)
+
+
+_openhab_watch: "heal.OpenHABWatch | None" = None
+
+
+@app.get("/api/system/openhab-boot", dependencies=[Depends(verify_api_key)])
+def openhab_boot_status():
+    """OpenHAB partito senza le sue feature (Redmine #607): stuck vero quando
+    la REST non risponde e nello state.json di Karaf c'e' bootDone senza il
+    repository di OpenHAB. Un riavvio non basta: serve svuotare la cache."""
+    stuck = (heal.openhab_boot_without_features(Path(config_manager.config.controller.data_path))
+             and not _oh_rest_ready())
+    return {"stuck": stuck}
+
+
+@app.post("/api/system/openhab-boot/clear-cache", response_model=OperationResponse,
+          dependencies=[Depends(verify_api_key)])
+def openhab_boot_clear_cache():
+    """Ferma OpenHAB, svuota userdata/cache e userdata/tmp e lo riavvia. Solo
+    nel caso di GET /api/system/openhab-boot, altrimenti 409: di norma la cache
+    non si svuota mai (Redmine #277)."""
+    reason = _maintenance_busy()
+    if reason:
+        raise HTTPException(409, f"Non adesso: {reason}")
+    if _oh_rest_ready():
+        raise HTTPException(409, "OpenHAB risponde: la cache non si svuota")
+    ok, msg = heal.clear_openhab_cache(config_manager, docker_manager)
+    if not ok:
+        raise HTTPException(409, msg)
+    if _openhab_watch is not None:
+        # HABApp perde la sincronizzazione dei thing: lo si riavvia quando la
+        # REST torna, come dopo un riavvio fatto dal controllo di OpenHAB.
+        threading.Thread(target=_openhab_watch._after_openhab_restart, daemon=True).start()
+    return OperationResponse(success=True, message=msg)
+
+
+@app.get("/api/system/ttyaml1", dependencies=[Depends(verify_api_key)])
+def ttyaml1_status():
+    """Seriale ttyAML1 delle ODROID-C4 con Armbian (Redmine #539, seguito di
+    #397): applies, state, level ("", "warn", "err"), message, device,
+    used_by, overlay, pending_kernel. Solo lettura: la correzione e'
+    script/ripara-ttyaml1.sh, lanciato dal PC."""
+    return ttyaml1.check(config_manager)
 
 
 @app.get("/api/system/serial-devices/warnings", dependencies=[Depends(verify_api_key)])

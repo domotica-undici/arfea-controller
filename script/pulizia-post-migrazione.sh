@@ -40,7 +40,13 @@
 #     "openhab3_is_installed: command not found") e i mount /srv/openhab*. Alla
 #     fine controlla che non resti niente. Dopo, tornare al nativo non e' piu'
 #     possibile. Senza --nativo dice cosa resta del nativo. Poi l'utente e il gruppo
-#     openhab dell'host a 9001:9001 come nel container (Redmine #869);
+#     openhab dell'host a 9001:9001 come nel container (Redmine #869). Con il nativo
+#     anche cio' che sta fuori dalle sue cartelle: le righe del cron che ci entrano
+#     (crontab degli utenti, /etc/crontab, /etc/cron.d; copia in /root, Redmine #846),
+#     di frontail /opt/frontail, i link di npm, l'utente e il gruppo, poi
+#     /usr/lib/node_modules se nodejs non c'e', e il riquadro "openHAB Log Viewer"
+#     nella UI di OpenHAB: righe di runtime.cfg e proprieta' salvate, tolte dalla
+#     console Karaf (Redmine #608);
 #   - con --pacchetti: i pacchetti che al controller non servono, ognuno solo se
 #     la sua condizione regge (OpenJDK se niente di nativo usa Java, linux-firmware
 #     col kernel Hardkernel 4.9 senza wifi/BT, nemmeno una chiavetta ancora CD-ROM,
@@ -55,6 +61,7 @@
 #   - con --pacchetti o --undici-nativo, se niente sull'host usa Java: la Java
 #     scompattata a mano (/opt/jdk di openHABian o di Undici, una JDK sciolta in
 #     /usr/lib/jvm, /root/zulu*), con le sue alternative.
+# Segnala, senza toccarla, una coda di posta di exim4 grande, col comando per toglierla.
 # Non tocca: in /root i dump del database di deasy (che il backup del controller
 # esclude) e gli archivi di Undici; deasy in docker con la sua Zulu (il kit si
 # copia da li'), i backup del controller, i volumi docker di servizi in uso. Non
@@ -284,7 +291,7 @@ oh_pkgs() {
     | awk '$4 != "not-installed" && $4 != "config-files" {print $1}'
 }
 # cio' che resta dell'OpenHAB nativo e di openHABian, una voce per riga
-nat_left() {
+nat_core() {
   local p
   dpkg-query -W -f='${Package} ${Status} ${Version}\n' 'openhab*' 2>/dev/null \
     | awk '$4 != "not-installed" && $4 != "config-files" {print "pacchetto " $1 " " $5 " (" $4 ")"}'
@@ -303,12 +310,307 @@ nat_left() {
   for p in $(apt_sources); do grep -qE "^[^#]*($OH_REPO)" "$p" && echo "repository apt di OpenHAB in $p"; done
   return 0
 }
-NATIVO_ASKED=$NATIVO
+
+# Cio' che il nativo lascia fuori dalle sue cartelle (Redmine #846, #608). Le *_left
+# dicono cosa c'e' (per nat_left), le *_clean lo stampano e, con --apply, lo tolgono:
+# girano nel passo del nativo, alle sue stesse condizioni.
+# dove va in /root la copia di un file prima di cambiarlo (mai sopra una copia vecchia)
+copy_dest() {
+  local d=/root/$1.prima-della-pulizia
+  [[ -e $d ]] && d+=.$(date +%Y%m%d-%H%M%S)
+  echo "$d"
+}
+
+# Le righe del cron che entrano nelle cartelle del nativo: tolte le cartelle falliscono a
+# ogni giro, e cron manda l'errore per posta. Su un impianto c'era "*/10 * * * * cd
+# /etc/openhab2/scripts && /bin/bash system_operations.sh update_vpn_ip": la posta non si
+# consegnava, e i rimbalzi congelati di exim4 hanno finito gli inode del disco (809.818
+# file in /var/spool/exim4). Crontab degli utenti, /etc/crontab e /etc/cron.d (non i file
+# col punto nel nome: cron li salta). Le assegnazioni (PATH=...) restano: valgono anche
+# per le altre righe
+CRON_SPOOL=/var/spool/cron/crontabs
+CRON_LINE=$'^[[:space:]]*[^#[:space:]].*[[:space:]=:;"\'(`<>|&]/(etc|var/lib|usr/share|var/log)/openhab'
+CRON_ENV='^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*='
+cron_match() { grep -E "$CRON_LINE" "$1" 2>/dev/null | grep -vE "$CRON_ENV"; }
+cron_strip() { sed -E -e "\\%$CRON_ENV%b" -e "\\%$CRON_LINE%d" "$@"; }
+cron_where() { if [[ $1 == "$CRON_SPOOL"/* ]]; then echo "crontab di ${1##*/}"; else echo "$1"; fi; }
+cron_files() {
+  local f
+  for f in "$CRON_SPOOL"/* /etc/crontab /etc/cron.d/*; do
+    [[ -f $f ]] || continue
+    [[ $f == /etc/cron.d/* && ${f##*/} == *.* ]] && continue
+    cron_match "$f" | grep -q . && echo "$f"
+  done
+  return 0
+}
+cron_left() {
+  local f l
+  for f in $(cron_files); do
+    while IFS= read -r l; do echo "$(cron_where "$f"): $l"; done < <(cron_match "$f")
+  done
+}
+cron_clean() {
+  local f u d l
+  for f in $(cron_files); do
+    while IFS= read -r l; do echo "cron: $(cron_where "$f"): $l"; done < <(cron_match "$f")
+    $APPLY || continue
+    if [[ $f == "$CRON_SPOOL"/* ]]; then
+      u=${f##*/}
+      # il crontab di un utente che non c'e' piu' cron non lo esegue (ORPHAN): non fallisce
+      if ! getent passwd "$u" >/dev/null; then echo "cron: crontab di $u resta, l'utente non c'e' piu' e cron non lo esegue"; continue; fi
+      d=$(copy_dest "crontab-$u")
+      if ! crontab -u "$u" -l >"$d" 2>/dev/null; then rm -f "$d"; echo "ERRORE: crontab di $u non letto, resta com'era"; continue; fi
+      chmod 600 "$d"
+      if cron_strip "$d" | crontab -u "$u" -; then
+        echo "cron: righe tolte dal crontab di $u (copia in $d, si rimette con crontab -u $u $d)"
+      else
+        echo "ERRORE: crontab di $u non riscritto (copia in $d)"
+      fi
+    else
+      if [[ $f == /etc/crontab ]]; then d=$(copy_dest crontab); else d=$(copy_dest "cron.d-${f##*/}"); fi
+      if cp -a "$f" "$d" && cron_strip -i "$f"; then echo "cron: righe tolte da $f (copia in $d)"
+      else echo "ERRORE: $f non cambiato"; fi
+    fi
+  done
+}
+
+# frontail, il Log Viewer di openHABian: un clone git in /opt/frontail (88 MB, nessun
+# pacchetto lo possiede) installato con npm (il link /usr/lib/node_modules/frontail ->
+# /opt/frontail e /usr/bin/frontail), e l'utente e il gruppo frontail. Il passo del nativo
+# ne toglieva solo l'unita'. Dei bin solo i link
+FR_PATHS=(/opt/frontail /usr/lib/node_modules/frontail /usr/bin/frontail /usr/local/bin/frontail)
+FR_UNITS=(/etc/systemd/system/frontail.service /lib/systemd/system/frontail.service /usr/lib/systemd/system/frontail.service)
+fr_paths() {
+  local p
+  for p in "${FR_PATHS[@]}"; do
+    [[ -e $p || -L $p ]] || continue
+    [[ $p == */bin/frontail && ! -L $p ]] && continue
+    dpkg -S "$p" >/dev/null 2>&1 || echo "$p"
+  done
+  return 0
+}
+fr_left() {
+  local p
+  for p in $(fr_paths); do
+    if [[ -L $p ]]; then echo "$p -> $(readlink "$p")"; else echo "$p ($(size_of "$p"))"; fi
+  done
+  getent passwd frontail >/dev/null && echo "utente frontail"
+  getent group frontail >/dev/null && echo "gruppo frontail"
+  return 0
+}
+# un processo dell'host (come host_proc) con l'uid (-u) o il gid (-g) $2
+host_owner_proc() {
+  local p f=%u
+  [[ $1 == -g ]] && f=%g
+  for p in /proc/[0-9]*; do
+    [[ "$(readlink "$p/ns/mnt" 2>/dev/null)" == "$host_ns" ]] || continue
+    [[ "$(stat -c "$f" "$p" 2>/dev/null)" == "$2" ]] && return 0
+  done
+  return 1
+}
+# "uid gid percorso" dei file dell'host con l'uid $1 o il gid $2 (vuoto: non c'e'), con
+# le esclusioni di oh_user_files e senza la cartella $3 (quella che se ne va prima)
+fr_owned() {
+  local m e=()
+  [[ -n $1 ]] && e+=(-uid "$1")
+  [[ -n $2 ]] && { [[ ${#e[@]} -gt 0 ]] && e+=(-o); e+=(-gid "$2"); }
+  [[ ${#e[@]} -gt 0 ]] || return 0
+  for m in $(findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,f2fs -o TARGET </dev/null); do
+    find "$m" -xdev \( -path /var/lib/docker -o -path /var/lib/containerd -o -path /opt/docker_store -o -path "${3:-/-}" \) -prune \
+      -o \( "${e[@]}" \) -printf '%U %G %p\n' 2>/dev/null
+  done
+}
+# /opt/frontail e i link quando l'unita' frontail non c'e' piu' e nessun processo li usa;
+# l'utente e il gruppo se non hanno file ne' processi
+fr_clean() {
+  local p paths units="" why="" skip="" uid gid own n pu wu="" wg=""
+  paths=$(fr_paths)
+  if [[ -n $paths ]]; then
+    for p in "${FR_UNITS[@]}"; do
+      [[ -e $p || -L $p ]] || continue
+      # nella prova a vuoto quella in /etc/systemd/system non conta: la toglie il passo del nativo
+      if ! $APPLY && [[ $p == /etc/systemd/system/frontail.service ]]; then continue; fi
+      units+="$p "
+    done
+    if [[ -n $units ]]; then why="c'e' ancora l'unita' frontail (${units% })"
+    elif systemctl is-active --quiet frontail 2>/dev/null; then why="frontail e' attivo"
+    elif host_cmd 'frontail'; then why="un processo dell'host usa frontail"
+    elif mounted_by_container /opt/frontail; then why="un container monta /opt/frontail"
+    fi
+    for p in $paths; do
+      if [[ -n $why ]]; then echo "frontail: $p resta, $why"; continue; fi
+      if [[ -L $p ]]; then echo "frontail: $p -> $(readlink "$p")"; else echo "frontail: $p ($(size_of "$p"))"; fi
+      run rm -rf "$p"
+    done
+    # nella prova a vuoto i file di /opt/frontail non contano per l'utente: se ne vanno prima
+    [[ -z $why ]] && ! $APPLY && skip=/opt/frontail
+  fi
+  uid=$(getent passwd frontail | cut -d: -f3); gid=$(getent group frontail | cut -d: -f3)
+  [[ -n $uid || -n $gid ]] || return 0
+  [[ -n $uid ]] && host_owner_proc -u "$uid" && wu="gira un suo processo"
+  [[ -n $gid ]] && host_owner_proc -g "$gid" && wg="gira un processo del gruppo"
+  if [[ -n $gid && -z $wg ]]; then
+    pu=$(getent passwd | awk -F: -v g="$gid" '$4 == g && $1 != "frontail" {print $1}' | tr '\n' ' ')
+    [[ -n $pu ]] && wg="e' il gruppo principale di ${pu% }"
+  fi
+  own=$(fr_owned "$uid" "$gid" "$skip")
+  if [[ -n $uid && -z $wu ]]; then
+    n=$(awk -v u="$uid" '$1 == u' <<<"$own" | grep -c .)
+    (( n > 0 )) && wu="ha $n file sull'host (per esempio $(awk -v u="$uid" '$1 == u {sub(/^[^ ]+ [^ ]+ /, ""); print; exit}' <<<"$own"))"
+  fi
+  if [[ -n $gid && -z $wg ]]; then
+    n=$(awk -v g="$gid" '$2 == g' <<<"$own" | grep -c .)
+    (( n > 0 )) && wg="ha $n file sull'host (per esempio $(awk -v g="$gid" '$2 == g {sub(/^[^ ]+ [^ ]+ /, ""); print; exit}' <<<"$own"))"
+  fi
+  if [[ -n $uid ]]; then
+    if [[ -n $wu ]]; then
+      echo "frontail: utente frontail resta, $wu"
+    else
+      echo "frontail: utente frontail (uid $uid), senza file ne' processi"
+      if $APPLY && ! userdel frontail >/dev/null 2>&1; then echo "ERRORE: userdel frontail non riuscito"; fi
+    fi
+  fi
+  if [[ -n $gid ]]; then
+    if [[ -n $uid && -n $wu ]]; then
+      echo "frontail: gruppo frontail resta con l'utente"
+    elif [[ -n $wg ]]; then
+      echo "frontail: gruppo frontail resta, $wg"
+    else
+      echo "frontail: gruppo frontail (gid $gid), senza file ne' processi"
+      # userdel lo toglie gia' se e' il gruppo dell'utente e non ha altri membri
+      if $APPLY && getent group frontail >/dev/null && ! groupdel frontail >/dev/null 2>&1; then
+        echo "ERRORE: groupdel frontail non riuscito"
+      fi
+    fi
+  fi
+}
+
+# /usr/lib/node_modules senza nodejs: con frontail ci restano il suo link e cio' che dpkg
+# lascia di npm e corepack quando toglie nodejs (i file che npm aggiorna da se' non sono
+# del pacchetto). Si toglie intera se nodejs non e' installato, nessun pacchetto ha file
+# li' dentro, non c'e' un node fuori dai pacchetti e nessun processo la usa; con lei i
+# link di /usr/bin e /usr/local/bin che ci puntano (npm, npx, corepack)
+NM=/usr/lib/node_modules
+nm_pkgs() { dpkg -S "$NM*" 2>/dev/null | sed 's/: .*//' | tr ',' '\n' | tr -d ' ' | sort -u | tr '\n' ' '; }
+nm_left() {
+  [[ -d $NM && ! -L $NM ]] && ! installed nodejs && [[ -z "$(nm_pkgs)" ]] || return 0
+  echo "$NM senza nodejs ($(size_of "$NM"): $(ls -A "$NM" | paste -sd " "))"
+}
+nm_clean() {
+  local why="" p l
+  [[ -d $NM && ! -L $NM ]] && ! installed nodejs || return 0
+  p=$(nm_pkgs)
+  if [[ -n ${p// /} ]]; then why="ci sono file dei pacchetti ${p% }"
+  elif l=$(command -v node || command -v nodejs); then why="c'e' un node fuori dai pacchetti ($l)"
+  elif host_cmd "$NM/"; then why="un processo dell'host la usa"
+  elif mounted_by_container "$NM"; then why="un container la monta"
+  fi
+  if [[ -n $why ]]; then echo "node_modules: $NM resta, $why"; return 0; fi
+  echo "node_modules: $NM, nodejs non e' installato ($(size_of "$NM"): $(ls -A "$NM" | paste -sd " "))"
+  for l in /usr/bin/* /usr/local/bin/*; do
+    [[ -L $l && "$(readlink "$l")" == *lib/node_modules/* ]] || continue
+    [[ " ${FR_PATHS[*]} " == *" $l "* ]] && continue   # quelli di frontail li toglie fr_clean
+    dpkg -S "$l" >/dev/null 2>&1 && continue
+    echo "node_modules: link $l -> $(readlink "$l")"; run rm -f "$l"
+  done
+  run rm -rf "$NM"
+}
+
+# Il riquadro "openHAB Log Viewer" che openHABian aggiunge alla UI di OpenHAB: righe
+# <pid>:frontail-link-name|url|imageurl in conf/services/runtime.cfg, che la migrazione
+# porta nel container. Punta alla 9001 di frontail, che non c'e' piu'. Togliere le righe
+# non basta: OpenHAB ha gia' salvato le proprieta' nella sua configurazione
+# (userdata/config/<pid>.config), e da li' si tolgono con la console Karaf
+OHD=/opt/docker_store/openhab
+RTCFG=$OHD/conf/services/runtime.cfg
+TILE_RE='^[[:space:]]*[A-Za-z0-9_.-]+:frontail-link-[A-Za-z]+[[:space:]]*='
+tile_saved() {  # "<pid> <proprieta'>" salvate da OpenHAB (file con le righe in CRLF)
+  local f pid
+  while IFS= read -r f; do
+    pid=$(sed -n 's/^service\.pid="\([^"]*\)".*/\1/p' "$f" | head -n1)
+    [[ $pid =~ ^[A-Za-z0-9_.-]+$ ]] || continue
+    grep -oE '^frontail-link-[A-Za-z]+' "$f" | sed "s/^/$pid /"
+  done < <(grep -rlsE '^frontail-link-[A-Za-z]+[[:space:]]*=' "$OHD/userdata/config" --include='*.config')
+  return 0
+}
+tile_has() { tile_saved | awk -v p="$1" '$1 == p {f = 1} END {exit !f}'; }
+tile_left() {
+  local n=0
+  [[ -f $RTCFG ]] && n=$(grep -cE "$TILE_RE" "$RTCFG")
+  (( n > 0 )) && echo "$n righe frontail-link in $RTCFG"
+  tile_saved | sed "s/^/proprieta' salvata in OpenHAB: /"
+  return 0
+}
+# La console Karaf del container openhab, come in sicurezza-host.sh: i comandi da stdin (come
+# argomento OpenHAB 5 non li esegue). Il client esce sempre con 0: l'esito si guarda su
+# cio' che OpenHAB ha salvato
+karaf() {
+  timeout 120 docker exec -i openhab /openhab/runtime/bin/client -p habopen 2>&1 | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g'
+}
+tile_clean() {
+  local n=0 saved pid keys k d tmp out man i cmds
+  [[ -f $RTCFG ]] && n=$(grep -cE "$TILE_RE" "$RTCFG")
+  saved=$(tile_saved)
+  (( n > 0 )) || [[ -n $saved ]] || return 0
+  if (( n > 0 )); then
+    echo "riquadro di frontail: $n righe di $RTCFG ($(grep -oE '[A-Za-z0-9_.-]+:frontail-link-[A-Za-z]+' "$RTCFG" | tr '\n' ' ' | sed 's/ $//'))"
+    if $APPLY; then
+      d=$(copy_dest runtime.cfg); tmp=${RTCFG%/*}/.runtime.cfg.pulizia
+      if cp -a "$RTCFG" "$d" && grep -vE "$TILE_RE" "$RTCFG" >"$tmp" && chmod --reference="$RTCFG" "$tmp" \
+         && chown 9001:9001 "$tmp" && mv -f "$tmp" "$RTCFG"; then
+        echo "riquadro di frontail: righe tolte da $RTCFG (copia in $d)"
+        # OpenHAB rilegge il file: la console dopo, perche' non rimetta le proprieta' tolte
+        [[ -n $saved ]] && sleep 10
+      else
+        rm -f "$tmp"; echo "ERRORE: $RTCFG non cambiato"
+      fi
+    fi
+  fi
+  for pid in $(awk '{print $1}' <<<"$saved" | sort -u); do
+    keys=$(awk -v p="$pid" '$1 == p {print $2}' <<<"$saved" | sort -u | tr '\n' ' ')
+    cmds=("config:edit $pid")
+    for k in $keys; do cmds+=("config:property-delete $k"); done
+    cmds+=(config:update)
+    man="printf '%s\n' $(printf "'%s' " "${cmds[@]}")| sudo docker exec -i openhab /openhab/runtime/bin/client -p habopen"
+    echo "riquadro di frontail: proprieta' salvate in OpenHAB ($pid: ${keys% })"
+    if ! $APPLY; then
+      out=$(printf '%s\n' "config:list \"(service.pid=$pid)\"" | karaf)
+      if grep -q 'frontail-link-' <<<"$out"; then
+        echo "  la console Karaf risponde: con --apply si tolgono da li'"
+      else
+        echo "  la console Karaf non risponde ($(grep . <<<"$out" | tail -n1 | cut -c1-100)): con --apply restano, a mano: $man"
+      fi
+      continue
+    fi
+    out=$(printf '%s\n' "${cmds[@]}" | karaf)
+    for i in 1 2 3 4 5 6 7 8 9 10; do   # ConfigAdmin scrive il file subito, ma non si sa mai
+      tile_has "$pid" || break
+      sleep 1
+    done
+    if tile_has "$pid"; then
+      echo "ERRORE: proprieta' non tolte dalla console Karaf ($(grep . <<<"$out" | tail -n1 | cut -c1-100)): a mano $man"
+    else
+      echo "riquadro di frontail: proprieta' tolte dalla console Karaf ($pid)"
+    fi
+  done
+}
+
+nat_extra() {
+  cron_left | sed 's/^/cron: /'
+  fr_left | sed 's/^/frontail: /'
+  nm_left | sed 's/^/node_modules: /'
+  tile_left | sed 's/^/riquadro di frontail: /'
+}
+NAT_EXTRA_RE='^(cron|frontail|node_modules|riquadro di frontail): '
+nat_left() { nat_core; nat_extra; }
+
+# NAT_DONE: il nativo se ne va adesso o non c'e' gia' piu' (per il passo 8c)
+NATIVO_ASKED=$NATIVO; NAT_DONE=false
 nat=$(nat_left)
 if $NATIVO; then
   health=$(docker inspect -f '{{.State.Health.Status}}' openhab 2>/dev/null </dev/null)
   if [[ -z "$nat" ]]; then
-    echo "OpenHAB nativo: niente da togliere"; NATIVO=false
+    echo "OpenHAB nativo: niente da togliere"; NATIVO=false; NAT_DONE=true
   elif [[ "$health" != healthy ]]; then
     echo "OpenHAB nativo: resta, il container openhab non c'e' o non e' sano (${health:-assente})"; NATIVO=false
   else
@@ -335,7 +637,8 @@ if $NATIVO; then
   fi
 fi
 if $NATIVO; then
-  grep -v '^repository apt' <<<"$nat" | sed 's/^/OpenHAB nativo: /'
+  # le voci fuori dalle cartelle del nativo le stampano le *_clean, piu' sotto
+  grep -vE "^repository apt|$NAT_EXTRA_RE" <<<"$nat" | sed 's/^/OpenHAB nativo: /'
   # apt non deve togliere altro che i pacchetti di OpenHAB; se non li toglie, i loro
   # file restano (sotto un pacchetto installato non si cancella niente)
   go=true
@@ -379,12 +682,18 @@ if $NATIVO; then
     init_on || rm -f "$OHB_INIT"
   fi
   $go && drop_repo "$OH_REPO"
+  # fuori dalle cartelle del nativo (Redmine #846, #608): dopo di lui, cosi' l'unita'
+  # frontail e' gia' tolta. /usr/lib/node_modules anche al passo 8c, se nodejs se ne va
+  if $go; then
+    NAT_DONE=true
+    cron_clean; fr_clean; nm_clean; tile_clean
+  fi
   if $APPLY; then
     systemctl daemon-reload; systemctl reset-failed 2>/dev/null || true
     # il controllo: dell'OpenHAB nativo non deve restare niente
     nat=$(nat_left)
     if [[ -z "$nat" ]]; then
-      echo "OpenHAB nativo: tolto, sull'host non restano pacchetti, servizi, processi, cartelle, openHABian ne' repository"
+      echo "OpenHAB nativo: tolto, sull'host non restano pacchetti, servizi, processi, cartelle, openHABian, repository, righe del cron ne' avanzi di frontail"
     else
       echo "ATTENZIONE: dell'OpenHAB nativo resta ancora:"; sed 's/^/  /' <<<"$nat"
     fi
@@ -448,7 +757,8 @@ oh_user_fix() {  # oh_user_fix [stato]: con "stato" dice soltanto com'e'
   echo "utente openhab dell'host: ora $(id -u openhab):$(getent group openhab </dev/null | cut -d: -f3)$( (( n > 0 )) && echo ", ma restano $n file con l'uid o il gid vecchi")"
 }
 if ! $DOPO; then
-  if $NATIVO_ASKED && { [[ -z "$(nat_left)" ]] || { ! $APPLY && $NATIVO; }; }; then
+  # conta il nativo vero e proprio: righe del cron e avanzi di frontail non c'entrano
+  if $NATIVO_ASKED && { [[ -z "$(nat_core)" ]] || { ! $APPLY && $NATIVO; }; }; then
     oh_user_fix
   else
     oh_user_fix stato
@@ -511,6 +821,26 @@ if [[ -e /opt/execpipe.sh || -p /opt/mypipe ]] || crontab -l 2>/dev/null | grep 
       pkill -f '^/bin/bash /opt/execpipe.sh'; pkill -f '^sudo nohup /opt/execpipe.sh'; pkill -f '^cat /opt/mypipe'
       if cur=$(crontab -l 2>/dev/null); then printf '%s\n' "$cur" | grep -v execpipe | crontab -; fi
       rm -f /opt/mypipe /opt/execpipe.sh /opt/mypipeoutput.txt
+    fi
+  fi
+fi
+
+# 6b. La posta in coda di exim4. Cron manda per posta ogni errore, e se la posta non si
+#     consegna resta li': su un impianto i rimbalzi congelati erano 809.818 file e
+#     avevano finito gli inode del disco (Redmine #846). La pulizia non la tocca: se e'
+#     grande lo dice, col comando per toglierla
+EXIM=/var/spool/exim4
+if [[ -d $EXIM/input || -d $EXIM/msglog ]]; then
+  en=$(timeout 300 find "$EXIM/input" "$EXIM/msglog" -type f 2>/dev/null | wc -l)
+  ekb=$(timeout 300 du -sk "$EXIM/input" "$EXIM/msglog" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+  if (( en > 1000 || ekb > 102400 )); then
+    echo "posta in coda di exim4: $en file, $((ekb / 1024)) MB in $EXIM/input e $EXIM/msglog (inode di / in uso: $(df -Pi / | awk 'NR == 2 {print $5}')): resta, la pulizia non la tocca"
+    # exim4 da solo: exiqgrep vuole moduli perl che sulle installazioni minime mancano
+    if command -v exim4 >/dev/null; then
+      echo "  quanti messaggi e quanti congelati: sudo exim4 -bpc; sudo exim4 -bp | grep -c frozen"
+      echo "  per togliere i congelati: sudo exim4 -bp | awk '/frozen/ {print \$3}' | sudo xargs -r exim4 -Mrm"
+    else
+      echo "  exim4 non c'e' piu', la coda si toglie con: sudo rm -rf $EXIM/input $EXIM/msglog"
     fi
   fi
 fi
@@ -815,6 +1145,12 @@ if $DOPO; then :
 elif [[ "$(dpkg-query -W -f='${Status}' nodejs 2>/dev/null)" != *" installed" ]] \
    || { ! $APPLY && [[ "$GONE" == *" nodejs "* ]]; }; then
   drop_repo 'deb\.nodesource\.com'
+fi
+
+# 8c. /usr/lib/node_modules quando nodejs se ne e' andato adesso, al passo 8 (Redmine
+#     #608): solo con --nativo, se il nativo se n'e' andato o non c'era piu'
+if $NAT_DONE && [[ -d $NM && "$GONE" == *" nodejs "* ]]; then
+  if $APPLY; then nm_clean; else echo "node_modules: $NM si guarda dopo la rimozione di nodejs (con --apply, nello stesso giro)"; fi
 fi
 
 # 9. Cache apt, journal, log ruotati
