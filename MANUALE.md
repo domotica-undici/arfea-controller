@@ -1615,7 +1615,8 @@ diverse e si aggiornano anche separati. Il codice deve girare **sul motore di pr
 su quello nuovo**: il tarball del controller porta a bordo il codice nuovo, e il
 controller lo installa all'avvio anche dove l'immagine è ancora la vecchia, prima che
 qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HABApp
-25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3; il 26.10.3 anche sulla 26.11.0
+(release 2026.12.05, Redmine #1149). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple

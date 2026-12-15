@@ -376,11 +376,11 @@
     {
       "version": "2026.12.05",
       "date": "2026-12-15",
-      "notes": "Codice HABApp 26.10.3 (Redmine #303, #515, #829, #518). Immagini invariate rispetto alla 2026.12.04, nessuna migrazione. Carichi: un carico con type NC non commuta piu' all'infinito; si tratta come NO (ON = carico collegato) e HABApp.log lo dice. Se il contatto e' davvero NC si inverte sul link dell'item. Termostati: passando da riscaldamento a raffrescamento, e viceversa, le valvole dell'altro modo si chiudono; prima restavano com'erano. Gruppi creati da HABApp (somma dell'irrigazione, massimo delle valvole analogiche): si ricreano solo se mancano o sono diversi, non a ogni avvio. Cosi' ai riavvii non c'e' piu' l'errore «function.params» nel log; alla prima creazione resta, e' un difetto di HABApp (#518). Provato in locale su HABApp 25.12.0 e 26.10.1, codice vecchio e nuovo con i params di prova.",
+      "notes": "Codice HABApp 26.10.3 (Redmine #303, #515, #829, #518) e motore HABApp 26.11.0 (prima 26.10.1, Redmine #1149). Nessuna migrazione: la 26.11.0 non cambia il formato di config.yml, e i suoi cambi incompatibili (tag docker latest/stable, whenever 0.11, eascheduler 0.3.0) il codice ARFEA non li usa. Le altre immagini sono come nella 2026.12.04; Zigbee2MQTT 2.14.4 e' gia' l'ultima. Carichi: un carico con type NC non commuta piu' all'infinito; si tratta come NO (ON = carico collegato) e HABApp.log lo dice. Se il contatto e' davvero NC si inverte sul link dell'item. Termostati: passando da riscaldamento a raffrescamento, e viceversa, le valvole dell'altro modo si chiudono; prima restavano com'erano. Gruppi creati da HABApp (somma dell'irrigazione, massimo delle valvole analogiche): si ricreano solo se mancano o sono diversi, non a ogni avvio. Cosi' ai riavvii non c'e' piu' l'errore «function.params» nel log; alla prima creazione resta, e' un difetto di HABApp (#518), ancora presente nella 26.11.0. Provato in locale: codice vecchio e nuovo su HABApp 25.12.0 e 26.10.1, codice 26.10.3 su 26.10.1 e 26.11.0, con i params di prova.",
       "controller_min": "1.9.8",
       "images": {
         "openhab": "openhab/openhab:5.2.3",
-        "habapp": "spacemanspiff2007/habapp:26.10.1",
+        "habapp": "spacemanspiff2007/habapp:26.11.0",
         "zwave-js-ui": "zwavejs/zwave-js-ui:11.27.3",
         "mosquitto": "eclipse-mosquitto:2.1.2-alpine",
         "zigbee2mqtt": "koenkk/zigbee2mqtt:2.14.4",
@@ -389,7 +389,7 @@
       },
       "digests": {
         "openhab": "sha256:fa50a6934dfd5bcbf21db18af66f2558f58c6c493ba23bdeb7a894e764507a99",
-        "habapp": "sha256:059071e3edc1b7983be3d0f4e1b5d5548cfca2518ff99c6b093feeb803058eaf",
+        "habapp": "sha256:6b5353d40a58385255bc2ae8cd480cb1ee2f76ba653f6b1d3359672fff8b3a7c",
         "zwave-js-ui": "sha256:22a3375f3b27410588f9f29d07559fc0a35f97ffbef85c93330a80f8d6fa029b",
         "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
         "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",

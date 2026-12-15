@@ -697,7 +697,8 @@ logger = logging.getLogger(__name__)
 #          versione si rilegge a fine attesa, e una recreate di openhab fa
 #          ripartire l'attesa (#402). ttyAML1 delle C4 con Armbian: avviso
 #          quando manca o sparira' col prossimo kernel, GET /api/system/ttyaml1
-#          (#539). A bordo il codice HABApp 26.10.3 (#303, #515, #518, #829).
+#          (#539). A bordo il codice HABApp 26.10.3 (#303, #515, #518, #829);
+#          sulle nuove installazioni (template) HABApp 26.11.0 (#1149).
 #          pulizia-post-migrazione.sh: --nativo toglie anche le righe del cron
 #          che usano il nativo e gli avanzi di frontail, riquadro della UI
 #          compreso, e segnala la posta in coda di exim4 (#846, #608). Il
