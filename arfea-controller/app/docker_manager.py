@@ -697,6 +697,59 @@ class DockerManager:
                 results.append(res)
         return results
 
+    def pause_for_backup(self) -> tuple[list[str], list[str]]:
+        """Congela i servizi che girano, per il backup (Redmine #1185).
+
+        Con la pausa (freezer dei cgroup) i processi si fermano dove sono e i
+        file non cambiano mentre si scrive l'archivio; alla ripresa ripartono da
+        li', senza ricaricare niente. Prima il backup fermava e ricreava tutti i
+        container: OpenHAB ripartiva da capo, minuti di fermo a ogni backup e a
+        ogni aggiornamento di versione. Prima chi dipende dagli altri (l'ordine
+        di avvio al contrario). Un container che non si mette in pausa si ferma
+        come prima. Ritorna (in pausa, fermati)."""
+        order = self.cfg.get_startup_order()
+        names = [n for n in self.cfg.config.services if n not in order] + list(reversed(order))
+        paused: list[str] = []
+        stopped: list[str] = []
+        for name in names:
+            # Mai interrompersi a meta': chi chiama deve sapere chi e' in pausa
+            try:
+                container = self._get_container(self.cfg.config.services[name].container_name)
+                if container is None or container.status != "running":
+                    continue
+                container.pause()
+                paused.append(name)
+            except Exception as exc:
+                logger.warning("Backup: '%s' non si mette in pausa (%s): lo fermo", name, exc)
+                if self.stop_service(name).success:
+                    stopped.append(name)
+        logger.info("Backup: in pausa %s%s", ", ".join(paused) or "nessuno",
+                    f"; fermati {', '.join(stopped)}" if stopped else "")
+        return paused, stopped
+
+    def unpause(self, names: Optional[list[str]] = None) -> list[str]:
+        """Riprende i servizi in pausa: quelli indicati, o tutti quelli che lo
+        sono (all'avvio del controller: una pausa rimasta da un backup
+        interrotto, che nessuno toglierebbe piu'). Nell'ordine di avvio, prima
+        il broker e OpenHAB. Ritorna quelli ripresi."""
+        order = self.cfg.get_startup_order()
+        wanted = list(self.cfg.config.services) if names is None else list(names)
+        resumed: list[str] = []
+        for name in [n for n in order if n in wanted] + [n for n in wanted if n not in order]:
+            svc = self.cfg.config.services.get(name)
+            if svc is None:
+                continue
+            try:
+                # Un errore su uno non deve lasciare in pausa gli altri
+                container = self._get_container(svc.container_name)
+                if container is None or container.status != "paused":
+                    continue
+                container.unpause()
+                resumed.append(name)
+            except Exception as exc:
+                logger.error("'%s' resta in pausa: %s", name, exc)
+        return resumed
+
     def get_running_services(self) -> list[str]:
         """Return names of services whose container is currently running."""
         running = []

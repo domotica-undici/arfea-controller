@@ -2118,11 +2118,30 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
    1.8.4): stima l'archivio per eccesso e, se non c'è posto, **toglie i backup
    locali vecchi**, dal più vecchio. Se non basta nemmeno così si ferma lì, con
    l'impianto acceso, e lo dice.
-1. Ferma tutti i container (tranne il controller)
+1. Mette **in pausa** i servizi che girano (dal controller 1.9.13, Redmine #1185;
+   `docker pause`): i processi si congelano dove sono e i file non cambiano mentre si
+   scrive l'archivio. Un servizio che non si mette in pausa si ferma, come prima.
 2. Crea un `tar.gz` di `/opt/docker_store`, **cifrato con age** (`.tar.gz.age`,
    Redmine #771): il file in chiaro non esiste mai, nemmeno per un attimo
-3. Riavvia i container che erano attivi
+3. Toglie la pausa: i servizi riprendono da dove erano, **senza ripartire da capo**
+   (riavvia solo quelli che si erano dovuti fermare)
 4. Carica su WebDAV (se configurato)
+
+Fino al 1.9.12 il backup fermava e ricreava tutti i container: OpenHAB ripartiva da
+capo, e l'impianto restava fermo per minuti a ogni backup e a ogni aggiornamento di
+versione. Ora il fermo dura quanto l'archivio, e in un aggiornamento OpenHAB riparte
+solo se la release ne cambia la versione. Cosa resta da sapere:
+
+- durante la pausa gli eventi dei dispositivi non arrivano (come col fermo di prima);
+- i file sono quelli del momento della pausa, come dopo una mancanza di corrente: un
+  file che un programma stava scrivendo finisce a metà nell'archivio. Il rischio è lo
+  stesso di una mancanza di corrente, che quei programmi devono già reggere;
+- alla ripresa i client MQTT possono ricollegarsi al broker: per lui è passato il
+  tempo massimo di silenzio;
+- se il controller si riavvia a metà backup, al suo avvio toglie la pausa ai servizi
+  rimasti congelati e lo annota fra le riparazioni (`GET /api/system/repairs`).
+
+Il **ripristino** invece ferma i servizi, come prima: sovrascrive i loro file.
 
 Sulla centralina resta **solo l'ultimo backup completo**: lo storico sta su WebDAV,
 e su una eMMC da 16 GB ogni archivio in più toglie spazio a immagini e

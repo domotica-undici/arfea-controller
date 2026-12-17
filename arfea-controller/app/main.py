@@ -730,7 +730,11 @@ logger = logging.getLogger(__name__)
 #          stato toccato (#1184). Card «Software installato» nella sezione
 #          Aggiornamenti e GET /api/system/versions: versione di ogni servizio
 #          dall'etichetta dell'immagine in uso, codice HABApp, controller,
-#          sistema operativo, modello, kernel e Docker (#1186).
+#          sistema operativo, modello, kernel e Docker (#1186). Il backup mette
+#          in pausa i servizi invece di fermarli e ricrearli: il fermo dura
+#          quanto l'archivio e OpenHAB non riparte da capo, nemmeno nel backup
+#          di un aggiornamento che non lo cambia. Una pausa rimasta da un backup
+#          interrotto si toglie all'avvio del controller (#1185).
 VERSION = "1.9.13"
 
 # -- Globals initialised at startup -----------------------------------------
@@ -816,6 +820,16 @@ async def lifespan(app: FastAPI):
     release_manager = ReleaseManager(config_manager, docker_manager, backup_manager, habapp_manager)
     host_network = HostNetworkManager(config_manager)
     lan_guard = LanGuard(config_manager, docker_manager)
+
+    # Servizi rimasti in pausa da un backup interrotto (controller riavviato a
+    # meta'): li congela solo il backup, e senza questo restavano fermi, o la
+    # start_all_enabled li cancellava e ricreava (Redmine #1185). Prima di tutto
+    # il resto, anche dell'aggiornamento all'avvio, che salta l'avvio dei servizi.
+    try:
+        for name in docker_manager.unpause():
+            heal.record(config_manager, name, "ripreso dalla pausa di un backup interrotto")
+    except Exception as exc:
+        logger.warning("Servizi in pausa non ripresi all'avvio: %s", exc)
 
     # Esito dell'eventuale aggiornamento avviato dal controller precedente
     _load_update_status()

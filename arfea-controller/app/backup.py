@@ -379,7 +379,7 @@ class BackupManager:
                 completed_at=datetime.now(),
             )
             return self.status
-        self.status.message = "Arresto container in corso..."
+        self.status.message = "Pausa dei servizi..."
 
         # Read UUID for filename
         uuid_file = data_path / "openhab" / "userdata" / "uuid"
@@ -389,13 +389,15 @@ class BackupManager:
         archive_path = backup_dir / filename
         encryptor = None
 
-        # Record running services before stopping
-        previously_running = self.docker.get_running_services()
+        # Servizi in pausa, non fermati (Redmine #1185): il fermo dura quanto
+        # l'archivio, e alla ripresa niente riparte da capo. Chi non si mette in
+        # pausa si ferma e si riavvia come prima.
+        paused: list[str] = []
+        stopped: list[str] = []
         restarted = False
 
         try:
-            # Stop all containers except ourselves
-            self.docker.stop_all()
+            paused, stopped = self.docker.pause_for_backup()
 
             # Archivio cifrato: il tar.gz va dritto in age, che scrive il file
             # .age. Il tar in chiaro non tocca mai il disco (Redmine #771).
@@ -419,13 +421,13 @@ class BackupManager:
             size_mb = archive_path.stat().st_size / 1024 / 1024
             logger.info("Archive created: %s (%.1f MB)", archive_path, size_mb)
 
-            # I container tornano su PRIMA dell'upload: l'archivio e' gia' su disco ed
+            # I servizi tornano su PRIMA dell'upload: l'archivio e' gia' su disco ed
             # e' coerente, tenere l'impianto fermo anche per la trasmissione e' downtime
             # inutile. Su una linea domestica mezzo giga di backup sono decine di minuti
             # (e con l'apply di release davanti, decine di minuti di impianto spento).
             self.status.state = BackupState.RESTARTING_CONTAINERS
-            self.status.message = "Riavvio container..."
-            self._restart_services(previously_running)
+            self.status.message = "Ripresa dei servizi..."
+            self._resume_services(paused, stopped)
             restarted = True
 
             # L'archivio c'e' ed e' completo: da qui e' un punto di ripristino, e sulla
@@ -485,12 +487,13 @@ class BackupManager:
                 started_at=self.status.started_at,
                 completed_at=datetime.now(),
             )
-            # Always try to restart services on failure
+            # I servizi tornano su anche se il backup fallisce. Tutti quelli in
+            # pausa: se la pausa si e' interrotta a meta', l'elenco qui e' vuoto
             if not restarted:
                 try:
-                    self._restart_services(previously_running)
+                    self._resume_services(None, stopped)
                 except Exception:
-                    logger.error("Failed to restart services after backup failure")
+                    logger.error("Servizi non ripresi dopo il backup fallito")
 
         return self.status
 
@@ -622,6 +625,18 @@ class BackupManager:
             for member in tar:
                 flt(member, str(data_path))
         return counts
+
+    def _resume_services(self, paused: list[str] | None, stopped: list[str]) -> None:
+        """Toglie la pausa (``None``: a tutti quelli in pausa), poi riavvia chi
+        non si era messo in pausa ed era stato fermato. Prima la pausa: il
+        riavvio degli altri puo' durare, e non deve tenere fermi i primi."""
+        resumed = self.docker.unpause(paused)
+        left = [n for n in (paused or []) if n not in resumed]
+        if left:
+            logger.error("Backup: restano in pausa %s", ", ".join(left))
+        logger.info("Backup: ripresi %s", ", ".join(resumed) or "nessuno")
+        if stopped:
+            self._restart_services(stopped)
 
     def _restart_services(self, service_names: list[str]) -> None:
         """Restart all previously-running services in dependency order.
