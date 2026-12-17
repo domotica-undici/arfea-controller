@@ -1,7 +1,39 @@
+import functools
 import logging
 log = logging.getLogger('HABApp')
 
 import HABApp
+
+
+def _same_value(a, b):
+    if a == b:
+        return True
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def skip_own_default(function, default):
+    '''
+    Gestore per bindItem quando l'item e' NULL e gli si scrive il valore di
+    default. L'evento di quella scrittura (NULL -> default) arriva in un altro
+    thread, a volte prima che il __init__ di chi chiama abbia assegnato il
+    valore: il gestore trovava l'oggetto a meta' (AttributeError al primo
+    avvio, Redmine #1155). Il __init__ assegna comunque lo stesso valore,
+    quindi quel primo evento si salta; tutti gli altri passano.
+    '''
+    first = [True]
+
+    @functools.wraps(function)
+    def handler(event):
+        if first[0]:
+            first[0] = False
+            if getattr(event, 'old_value', None) is None and _same_value(event.value, default):
+                return None
+        return function(event)
+    return handler
+
 
 class Utils(HABApp.Rule):
     def __init__(self):
@@ -16,12 +48,13 @@ class Utils(HABApp.Rule):
     def bindItem(self, itemName, function=None, event=None, defaultValue=None):
         if self.openhab.item_exists(itemName):
             myItem = self.openhab.get_item(itemName)
-            self.listen_event(itemName, function, event)
             ret = None
             if (myItem.state == None or myItem.state == 'NULL') and defaultValue != None:
                 ret = defaultValue
+                self.listen_event(itemName, skip_own_default(function, defaultValue), event)
                 self.sendUpdateToItem(itemName, defaultValue)
             else:
+                self.listen_event(itemName, function, event)
                 ret = myItem.state
         else:
             ret = defaultValue

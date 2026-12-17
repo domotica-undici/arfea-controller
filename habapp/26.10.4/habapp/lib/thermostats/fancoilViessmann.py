@@ -49,11 +49,21 @@ class FANCOIL_VIESSMANN(HABApp.Rule):
     def parameter_changed(self, parameter, old_value, new_value):
         return
 
+    def _status(self):
+        '''Bit di stato del fancoil (<fancoil>_statusbits), o None se l'item non c'e'
+        o non ha ancora un valore (primo avvio, thing non ancora collegato): allora
+        il fancoil non si tocca, senza errore (Redmine #1155).'''
+        item = self.oh.get_item(f'{self.fancoilName}_statusbits')
+        try:
+            return int(float(item.state))
+        except (AttributeError, TypeError, ValueError):
+            log.info(f'{self.fancoilName}_statusbits senza valore: fancoil {self.fancoilName} non aggiornato')
+            return None
+
     def thermostat_mode_changed(self, event):
-        if self.oh.get_item(f'{self.fancoilName}_statusbits').state == 'NULL':
+        fcStatus = self._status()
+        if fcStatus is None:
             return
-        
-        fcStatus = int(self.oh.get_item(f'{self.fancoilName}_statusbits').state)
 
         value = float(event.value)
         if value == self.states.internalModes()["OFF"]:
@@ -87,10 +97,9 @@ class FANCOIL_VIESSMANN(HABApp.Rule):
     def speed_changed(self, event):
         speed = float(event.value)
 
-        if self.oh.get_item(f'{self.fancoilName}_statusbits').state == 'NULL':
+        fcStatus = self._status()
+        if fcStatus is None:
             return
-
-        fcStatus = int(self.oh.get_item(f'{self.fancoilName}_statusbits').state)
         t_and = 0b1111111111111111 #means "do nothing"
         retValue = fcStatus & t_and 
 
@@ -137,10 +146,9 @@ class FANCOIL_VIESSMANN(HABApp.Rule):
         self.openhab.send_command(f'{self.fancoilName}_statusbits', retValue)
 
     def season_changed(self, event):
-        if self.oh.get_item(f'{self.fancoilName}_statusbits').state == 'NULL':
+        fcStatus = self._status()
+        if fcStatus is None:
             return
-
-        fcStatus = int(self.oh.get_item(f'{self.fancoilName}_statusbits').state)
         t_and = 0b1111111111111111 #means "do nothing"
         retValue = fcStatus & t_and 
 

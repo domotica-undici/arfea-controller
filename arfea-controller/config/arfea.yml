@@ -111,7 +111,7 @@ services:
   openhab:
     enabled: true
     core: true
-    image: "openhab/openhab:5.2.3"
+    image: "openhab/openhab:5.2.5"
     container_name: openhab
     restart_policy: unless-stopped
     network_mode: host
@@ -179,7 +179,7 @@ services:
   habapp:
     enabled: false
     core: false
-    image: "spacemanspiff2007/habapp:26.11.0"
+    image: "spacemanspiff2007/habapp:26.12.0"
     container_name: habapp
     restart_policy: unless-stopped
     depends_on:

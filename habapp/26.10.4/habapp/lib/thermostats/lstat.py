@@ -92,6 +92,17 @@ class LSTAT(HABApp.Rule):
     #triggered by subclass' callbacks 
     def parameter_changed(self, parameter, old_value, new_value):
         return
+
+    def _display(self, n):
+        '''Simboli del display (<nome>_symbol_direct_access<n>), o None se l'item
+        non c'e' o non ha ancora un valore (primo avvio): allora il display non si
+        tocca, come prima, ma senza errore (Redmine #1155).'''
+        item = self.oh.get_item(f'{self.name}_symbol_direct_access{n}')
+        try:
+            return int(float(item.state))
+        except (AttributeError, TypeError, ValueError):
+            log.info(f'{self.name}_symbol_direct_access{n} senza valore: display di {self.name} non aggiornato')
+            return None
 #_mode
     @property
     def mode(self):
@@ -116,12 +127,16 @@ class LSTAT(HABApp.Rule):
         myItem = f'{self.name}_symbol_direct_access2'
         if not self.oh.item_exists(myItem):
             self.oh.create_item('Number', myItem, label=myItem, tags=[], groups=[self.name])
-        myDisplay2 = int(self.oh.get_item(myItem).state)
 
         myItem = f'{self.name}_symbol_direct_access3'
         if not self.oh.item_exists(myItem):
             self.oh.create_item('Number', myItem, label=myItem, tags=[], groups=[self.name])
-        myDisplay3 = int(self.oh.get_item(myItem).state)
+
+        myDisplay2 = self._display(2)
+        myDisplay3 = self._display(3)
+        if myDisplay2 is None or myDisplay3 is None:
+            self.mode = value
+            return
         t_and = 0b1111111111110000
 
         if value == self.states.internalModes()["OFF"]:
@@ -170,7 +185,12 @@ class LSTAT(HABApp.Rule):
     def fanstate_changed(self, event):
         value = int(event.value)
 
-        myDisplay3 = int(self.oh.get_item(f'{self.name}_symbol_direct_access3').state)
+        myDisplay3 = self._display(3)
+        if myDisplay3 is None:
+            myDisplay3 = 0
+            display = False
+        else:
+            display = True
         t_and = 0b1111111111111100
         myDisplay3 = myDisplay3 & t_and
         t_or = 0b0000000000000001 #mi accerto che il simbolo della ventola (1° bit sia acceso)
@@ -190,7 +210,8 @@ class LSTAT(HABApp.Rule):
         
         self.fanstate = float(myState)
         #set on/off fan icon
-        self.utils.sendCommandToItem(f'{self.name}_symbol_direct_access3', myDisplay3)
+        if display:
+            self.utils.sendCommandToItem(f'{self.name}_symbol_direct_access3', myDisplay3)
         #set thermostat fan state item
         self.utils.sendCommandToItem(f'{self.name}_fancoils_internalSpeed', value)
 
@@ -202,7 +223,9 @@ class LSTAT(HABApp.Rule):
     def onoffvalves_changed(self, event):
         #change display accordingly
         retValue3 = 0
-        myDisplay3 = int(self.oh.get_item(f'{self.name}_symbol_direct_access3').state)
+        myDisplay3 = self._display(3)
+        if myDisplay3 is None:
+            return
         t_and = 0b1111111111110011
         retValue3 = myDisplay3 & t_and
 
@@ -218,7 +241,9 @@ class LSTAT(HABApp.Rule):
     def onoffvalves_heat_changed(self, event):
         #change display accordingly
         retValue3 = 0
-        myDisplay3 = int(self.oh.get_item(f'{self.name}_symbol_direct_access3').state)
+        myDisplay3 = self._display(3)
+        if myDisplay3 is None:
+            return
         t_and = 0b1111111111110011
         retValue3 = myDisplay3 & t_and
 

@@ -2,7 +2,7 @@ import logging
 log = logging.getLogger('HABApp')
 
 import HABApp
-from system.utils import create_group
+from system.utils import create_group, skip_own_default
 
 class States(HABApp.Rule):
     def __init__(self):
@@ -68,13 +68,18 @@ class THUtils(HABApp.Rule):
     '''
     def bindItem(self, itemName, function=None, event=None, defaultValue=None):
         myItem = self.openhab.get_item(itemName)
-        self.listen_event(itemName, function, event)
         ret = None
         if (myItem.state == None or myItem.state == 'NULL') and defaultValue != None:
             ret = defaultValue
             if self.openhab.item_exists(itemName):
+                # l'evento del default si salta: arriva prima che chi chiama
+                # abbia assegnato il valore (Redmine #1155)
+                self.listen_event(itemName, skip_own_default(function, defaultValue), event)
                 self.sendUpdateToItem(itemName, defaultValue)
+            else:
+                self.listen_event(itemName, function, event)
         else:
+            self.listen_event(itemName, function, event)
             ret = myItem.state
         return ret
 

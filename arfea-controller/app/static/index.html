@@ -1220,11 +1220,16 @@ function renderWifi(st) {
     cls = 'status-running'; text = 'Access point acceso: la scheda wifi non &egrave; collegata a nessuna rete';
   } else if (w.mode === 'connecting') {
     cls = 'status-running'; text = '<span class="spinner"></span>Connessione in corso...';
+  } else if (w.mode === 'external') {
+    cls = 'status-completed';
+    text = 'Accesa, ma la gestisce un altro programma (systemd-networkd di netplan, create_ap...), ' +
+      'non NetworkManager: il controller non la tocca e non accende l\'access point<br>' +
+      esc(((w.ip || {}).addresses || []).join(', '));
   } else {
     text = 'Non collegata';
   }
   var note = st.watchdog && st.watchdog.note;
-  if (note && w.mode !== 'client') text += '<br><small>' + esc(note) + '</small>';
+  if (note && w.mode !== 'client' && w.mode !== 'external') text += '<br><small>' + esc(note) + '</small>';
   el.className = 'status-bar ' + cls;
   el.innerHTML = text + '<br><small>Scheda ' + esc(w.device) + '</small>';
 

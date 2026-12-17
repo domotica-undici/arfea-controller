@@ -159,9 +159,16 @@ for i in $(seq 1 30); do
   sleep 10
 done
 [[ -n "$TOKEN" ]] || die "token admin non coniato; la console ha risposto: $(tr -s ' \n' ' ' <<<"$out" | tail -c 300)"
-code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"type":"Switch","name":"provaToken"}' \
-  http://127.0.0.1:18080/rest/items/provaToken)
+# Appena coniato il token, /rest/items puo' rispondere 404 per un minuto o due:
+# il servizio REST degli item non e' ancora su (visto con OpenHAB 5.2.5)
+code=""
+for i in $(seq 1 24); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{"type":"Switch","name":"provaToken"}' \
+    http://127.0.0.1:18080/rest/items/provaToken)
+  [[ "$code" == 20[01] ]] && break
+  sleep 5
+done
 [[ "$code" == 20[01] ]] || die "il token non scrive (HTTP $code)"
 curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/rest/items/provaToken
 sleep 60   # regole JS dello skeleton e addon finiscono di partire prima della fotografia

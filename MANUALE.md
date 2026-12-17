@@ -1616,7 +1616,8 @@ su quello nuovo**: il tarball del controller porta a bordo il codice nuovo, e il
 controller lo installa all'avvio anche dove l'immagine è ancora la vecchia, prima che
 qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HABApp
 25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3; il 26.10.3 anche sulla 26.11.0
-(release 2026.12.05, Redmine #1149). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+(release 2026.12.05, Redmine #1149), il 26.10.4 sulla 26.11.0 e sulla 26.12.0 (release
+2026.12.06, Redmine #1160). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple
@@ -1637,11 +1638,21 @@ corretta a mano.
 
 **Errore `function.params` nel log di HABApp.** OpenHAB 5 manda l'evento di un gruppo
 con una funzione senza parametri (SUM, MAX, EQUALITY) senza il campo `params`, e HABApp
-(25.12 e 26.x, ancora nella 26.11.0) lo scarta con un errore di validazione. Un gruppo
+(25.12 e 26.x fino alla 26.11.0) lo scarta con un errore di validazione. HABApp 26.12.0
+lo accetta (segnalato da noi, spacemanspiff2007/HABApp#531): con la release 2026.12.06
+l'errore sparisce. Un gruppo
 creato mentre HABApp gira entra nel suo registro solo al riavvio dopo; le regole ARFEA
 leggono i gruppi via REST e non ne risentono. Dal codice 26.10.3 i gruppi SUM e MAX
 delle regole ARFEA (`gIrrigation_valves_management`, `<termostato>_analogvalves`) si
 riscrivono solo se sono cambiati: niente più errore a ogni avvio (Redmine #518, #829).
+
+**Errori al primo avvio di un termostato.** Con item nuovi (impianto nuovo, termostato
+aggiunto) le regole scrivono i valori di default, e fino al codice 26.10.3 l'evento di
+quel valore poteva arrivare a chi l'aveva scritto prima della fine della sua
+inizializzazione: un traceback nel log, valore comunque giusto. Dal 26.10.4 quel primo
+evento si salta (`skip_own_default` in `lib/system/utils.py`), e LSTAT e fancoil
+Viessmann con il display o i bit di stato ancora senza valore non toccano il
+dispositivo, senza errore (Redmine #1155).
 
 **Log.** `logging.yml` è deployato solo se manca, con livello **WARN**. Se lo
 alzi a DEBUG per diagnosticare un impianto, un riavvio del container non te lo
@@ -1918,6 +1929,17 @@ nuova senza cavo). Il watchdog del controller:
 | AP acceso, **nessuno collegato**, ogni `retry_seconds` (default 5 min) | Spegne l'AP ~10-20 s, cerca la rete: se c'è si collega e l'AP resta spento, altrimenti lo riaccende |
 | AP acceso con **qualcuno collegato** | Non tocca nulla (sta configurando) |
 | AP acceso, nessuna rete wifi configurata, LAN tornata | Spegne l'AP |
+| AP che non parte (profilo che NetworkManager non accetta, indirizzo in conflitto) | Riprova dopo `retry_seconds`, non a ogni giro |
+| Wifi accesa e con un indirizzo, ma gestita da un altro programma (systemd-networkd di netplan, create_ap) | Non la tocca mai: niente AP e niente *Collega* sulla scheda (dal 1.9.12) |
+
+Fino al 1.9.11, su un impianto con la wifi di netplan e senza cavo, il watchdog
+credeva la centralina fuori rete e provava ad accendere l'AP ogni 10 secondi. La
+modifica del profilo falliva sempre (`netplan generate failed`), e in un mese
+NetworkManager era arrivato a quasi 1 GB di memoria. Se la modifica fosse
+riuscita, l'AP avrebbe tolto la wifi a systemd-networkd e la centralina sarebbe
+uscita dalla rete, VPN compresa (Redmine #1177). Su un controller più vecchio
+il rimedio è spegnere l'AP di emergenza (*Abilitato* off, o `PUT /api/network/ap`
+con `enabled: false`); la memoria già presa torna riavviando la centralina.
 
 Per configurare una rete nuova tramite l'AP:
 1. dal telefono/PC collegati alla rete `ARFEA-XXXX` (nome e password nella Web

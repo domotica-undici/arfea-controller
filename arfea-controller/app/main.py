@@ -707,7 +707,17 @@ logger = logging.getLogger(__name__)
 #          e params di HABApp, cache e tmp di OpenHAB) il controller non segue
 #          piu' i link: un link messo dal container gli faceva scrivere o
 #          cambiare di proprietario un file dell'host (#1148).
-VERSION = "1.9.11"
+#   1.9.12 Una wifi accesa, con un IPv4, che NetworkManager non gestisce
+#          (systemd-networkd di netplan, create_ap) il controller non la tocca
+#          piu': niente access point di emergenza, niente collegamento dalla Web
+#          UI. Su un impianto con la wifi di netplan e senza cavo il watchdog la
+#          credeva giu' e provava l'access point ogni 10 secondi: NetworkManager
+#          e' arrivato a 968 MB in un mese. Un access point che non parte si
+#          riprova dopo retry_seconds (#1177). A bordo il codice HABApp 26.10.4:
+#          l'evento del valore di default scritto all'avvio non arriva piu' a
+#          chi l'ha scritto (#1155). Sulle nuove installazioni (template)
+#          OpenHAB 5.2.5 e HABApp 26.12.0 (#1160, #1182).
+VERSION = "1.9.12"
 
 # -- Globals initialised at startup -----------------------------------------
 

@@ -1,7 +1,7 @@
 {
   "_commento": "Manifest delle versioni CERTIFICATE per le centraline ARFEA. Va pubblicato su controller.releases_url (es. https://cloud.domoticaundici.it/ota/releases.json). 'releases' è ordinato dalla più vecchia alla più recente: l'ordine definisce il percorso di upgrade attraversato dall'apply. 'latest' indica la versione bersaglio. Ogni release elenca i tag immagine certificati, sempre esatti (mai :latest o una major mobile come :11: l'apply scarica solo quando il tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno dell'installazione); l'apply scrive SOLO questi tag in arfea.yml. Dal controller 1.8.8 i servizi spenti ricevono solo il tag, senza download: l'immagine arriva quando vengono accesi. 'controller_min' (opzionale) blocca l'upgrade se il controller è troppo vecchio. 'migrations' (opzionale) elenca le versioni che hanno script migrations/<versione>/pre.sh|post.sh bundlati nel tarball OTA. 'habapp_code' (opzionale) è il CODICE HABApp (regole+librerie) versionato a parte dall'immagine: {version, url, sha256} del tarball prodotto da script/build-habapp-tarball.sh. version = engine+revisione (es. 25.12.0 -> 25.12.1) e può avanzare anche a immagine habapp invariata. L'apply lo scarica, verifica lo sha256, lo spacchetta e ri-provisiona; nel diff/UI compare come pseudo-servizio 'habapp-code'. Assente = nessun aggiornamento di codice per quella release.",
   "channel": "stable",
-  "latest": "2026.12.05",
+  "latest": "2026.12.06",
   "releases": [
     {
       "version": "2026.07.03",
@@ -400,6 +400,35 @@
         "version": "26.10.3",
         "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.3.tar.xz",
         "sha256": "db40033fc4dc4d163904d6c00b61263b9a596fca62c3a6ca79bfd6ba0aa0537d"
+      }
+    },
+    {
+      "version": "2026.12.06",
+      "date": "2026-12-17",
+      "notes": "OpenHAB 5.2.5 (prima 5.2.3, Redmine #1182), motore HABApp 26.12.0 (prima 26.11.0, Redmine #1160) e codice HABApp 26.10.4 (Redmine #1155). Nessuna migrazione. OpenHAB 5.2.4 e 5.2.5 sono solo correzioni: lette le note di rilascio e il diff della distribuzione (cambiano le versioni e un'opzione di Java che si aggiunge alle nostre); l'immagine parte come la 5.2.3. Correzioni di sicurezza: Java4Shell, XXE dalla LAN nei binding Sonos e UPnP Control, configurazione di CometVisu leggibile da fuori, accesso senza autenticazione all'addon MCP. HABApp 26.12.0 accetta i gruppi senza parametri (SUM, MAX, EQUALITY): l'errore «function.params» sparisce anche alla prima creazione (#518, HABApp #531). Il formato di config.yml non cambia, e i cambi a subscribe/unsubscribe MQTT il codice ARFEA non li usa. Codice 26.10.4: al primo avvio di un termostato nuovo niente piu' traceback nel log. Il valore di default scritto all'avvio non torna a chi l'ha scritto, e LSTAT e fancoil Viessmann con display o bit di stato ancora senza valore non toccano il dispositivo. Le altre immagini sono come nella 2026.12.05. Provato in locale con prova-habapp.sh su OpenHAB 5.2.5: codice 26.10.3 e 26.10.4 su HABApp 26.11.0 e 26.12.0, 0 errori col codice nuovo (334 righe di errore col vecchio al primo avvio); regole JS dello skeleton caricate e regola del widget lanciata col contesto.",
+      "controller_min": "1.9.8",
+      "images": {
+        "openhab": "openhab/openhab:5.2.5",
+        "habapp": "spacemanspiff2007/habapp:26.12.0",
+        "zwave-js-ui": "zwavejs/zwave-js-ui:11.27.3",
+        "mosquitto": "eclipse-mosquitto:2.1.2-alpine",
+        "zigbee2mqtt": "koenkk/zigbee2mqtt:2.14.4",
+        "node-red": "nodered/node-red:5.0.7-24-minimal",
+        "otbr": "openthread/border-router:sha-9802eb8"
+      },
+      "digests": {
+        "openhab": "sha256:78bb11484098841c7a58fe101507b423d007ca0d17623dd2eea8fa26816a0f81",
+        "habapp": "sha256:6f3ca0503c9590da4f4ac1d3e9399b41e933f649e02b34fde943877b0463a3a0",
+        "zwave-js-ui": "sha256:22a3375f3b27410588f9f29d07559fc0a35f97ffbef85c93330a80f8d6fa029b",
+        "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
+        "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",
+        "node-red": "sha256:828be222da3c61b10eebb85d5192d1da98e3e5d59c2fc1d7e9cd7958e0a69314",
+        "otbr": "sha256:7d8a197026c6cb69df505ff45fdb195af3aa0fdf49b3c3b929ed9ddb2129a90c"
+      },
+      "habapp_code": {
+        "version": "26.10.4",
+        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.4.tar.xz",
+        "sha256": "1cf3fd3d421e8b54d09e6758a5d79074278efc974e813e9164f97d2a71e6f7f5"
       }
     },
     {
