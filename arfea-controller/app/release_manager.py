@@ -43,6 +43,10 @@ _LOG_FILE = re.compile(r"\.log(\.\d+)?(\.gz)?$", re.IGNORECASE)
 # tarball del controller e gira sull'host, in un'unita' systemd transitoria.
 CLEANUP_SCRIPT_REL = "arfea-controller/script/pulizia-post-migrazione.sh"   # sotto data_path
 CLEANUP_UNIT = "arfea-pulizia"
+# Attesa di OpenHAB prima di coniare il token di HABApp, dopo che il recreate
+# ha gia' aspettato la salute fino a 10 minuti: una versione nuova aggiorna
+# l'userdata, e su una C4 ci mette anche di piu' (Redmine #1184)
+OPENHAB_READY_TIMEOUT = 900
 
 
 class ReleaseManager:
@@ -499,15 +503,53 @@ class ReleaseManager:
                 f"{result.stderr.strip()}"
             )
 
-    def _recreate_in_order(self, service_names: list[str]) -> None:
+    def _recreate_in_order(self, service_names: list[str],
+                           done: Optional[list[str]] = None,
+                           tried: Optional[list[str]] = None) -> None:
         """Ricrea i servizi indicati rispettando l'ordine delle dipendenze.
         I servizi non in startup order (disabilitati) sono ignorati: l'immagine
-        aggiornata si applicherà al prossimo avvio."""
+        aggiornata si applicherà al prossimo avvio. In ``done`` finiscono quelli
+        ripartiti (se un altro si ferma, loro non tornano indietro), in ``tried``
+        tutti quelli toccati (gli altri girano ancora con l'immagine di prima)."""
         order = [s for s in self.cfg.get_startup_order() if s in service_names]
         for name in order:
+            if tried is not None:
+                tried.append(name)
             res = self.docker.recreate_service(name)
             if not res.success:
                 raise RuntimeError(f"Recreate '{name}' fallito: {res.message}")
+            if done is not None:
+                done.append(name)
+
+    def _install_habapp_code(self, target_code: dict) -> tuple[bool, str]:
+        """Installa il codice HABApp con i servizi aggiornati gia' ripartiti.
+        Ritorna (installato, perche' no).
+
+        Il token di HABApp lo conia la console di OpenHAB, e serve solo a un
+        HABApp acceso il cui config.yml non ne ha uno. Fino al 1.9.12 il codice
+        si installava prima di ricreare i servizi, con OpenHAB appena riavviato
+        dal backup: la console non rispondeva in 2 minuti e l'aggiornamento si
+        fermava tutto, anche dove HABApp era spento (Redmine #1184). Ora si
+        aspetta OpenHAB, e se non arriva il codice resta per il prossimo giro
+        senza toccare niente."""
+        version = target_code["version"]
+        self.status.step = HABAPP_CODE
+        if self._habapp_enabled() and self.habapp.needs_config():
+            self.status.state = ReleaseUpdateState.WAITING_HEALTHY
+            self.status.message = "Attesa di OpenHAB per il token di HABApp..."
+            if not self.docker.wait_openhab_ready(timeout=OPENHAB_READY_TIMEOUT):
+                msg = (f"OpenHAB non pronto entro {OPENHAB_READY_TIMEOUT // 60} minuti: "
+                       f"senza la sua console non si conia il token di HABApp")
+                logger.warning("Codice HABApp %s non installato: %s", version, msg)
+                return (False, msg)
+        self.status.state = ReleaseUpdateState.RECREATING
+        self.status.message = f"Installazione codice HABApp {version}..."
+        ok, msg = self.habapp.install_code(
+            version, target_code.get("url", ""), target_code.get("sha256", ""))
+        if not ok:
+            logger.warning("Codice HABApp %s non installato: %s", version, msg)
+            return (False, msg)
+        return (True, "")
 
     def mark_starting(self) -> bool:
         """Prenota l'aggiornamento prima di rispondere alla richiesta. False se ce
@@ -658,6 +700,9 @@ class ReleaseManager:
         prev_images = {svc: self.cfg.config.services[svc].image for svc in {**pending, **idle}}
         prev_code = installed_code       # versione codice pre-apply (per rollback)
         code_installed = False
+        code_error = ""                  # codice HABApp non installato: perche'
+        recreated: list[str] = []        # ripartiti sani sulla versione nuova
+        touched: list[str] = []          # ricreati, o almeno provati
 
         try:
             # 1) migrazioni pre (una per release attraversata), solo upgrade completo
@@ -685,21 +730,6 @@ class ReleaseManager:
                 if not res.success:
                     raise RuntimeError(res.message)
 
-            # 2b) codice HABApp: scarica+verifica+unpack+provision (NON ricrea ancora
-            # il container: lo fa il passo 4, cosi' un solo recreate applica anche
-            # l'eventuale nuovo tag immagine habapp).
-            if apply_code:
-                self.status.step = HABAPP_CODE
-                self.status.message = f"Installazione codice HABApp {target_code['version']}..."
-                ok, msg = self.habapp.install_code(
-                    target_code["version"],
-                    target_code.get("url", ""),
-                    target_code.get("sha256", ""),
-                )
-                if not ok:
-                    raise RuntimeError(msg)
-                code_installed = True
-
             # 3) scrittura chirurgica dei soli tag in arfea.yml (spenti compresi)
             if pending or idle:
                 self.cfg.set_service_images({**pending, **idle})
@@ -712,18 +742,17 @@ class ReleaseManager:
             # il servizio cambiato va ricreato, anche senza tag nuovo
             volume_changed = self._apply_volume_removals(path) if migrate else []
 
-            # 4) recreate + health-gate. Se ho installato codice ma habapp non e' tra
-            # i servizi con tag nuovo (bump di solo codice), va comunque ricreato per
-            # caricare le regole nuove.
+            # 4) recreate + health-gate dei servizi aggiornati, HABApp escluso:
+            # OpenHAB riparte prima del codice HABApp, che puo' volere un token
+            # dalla sua console (Redmine #1184).
             recreate_targets = list(pending.keys())
-            if code_installed and self._habapp_enabled() and "habapp" not in recreate_targets:
-                recreate_targets.append("habapp")
             for svc in volume_changed:
                 if svc not in recreate_targets:
                     recreate_targets.append(svc)
+            first = [s for s in recreate_targets if s != "habapp"]
             self.status.state = ReleaseUpdateState.RECREATING
             self.status.step = ""
-            if "openhab" in recreate_targets:
+            if "openhab" in first:
                 # Chi guarda il widget di OpenHAB sta per perdere la pagina: che lo
                 # sappia prima, invece di vederla sparire (Redmine #197).
                 self.status.message = (
@@ -732,10 +761,25 @@ class ReleaseManager:
                 )
             else:
                 self.status.message = "Riavvio dei servizi aggiornati..."
-            self._recreate_in_order(recreate_targets)
+            self._recreate_in_order(first, recreated, touched)
 
-            # 5) migrazioni post, solo upgrade completo
-            if migrate:
+            # 5) codice HABApp: scarica, verifica, spacchetta, provisiona. Non
+            # ricrea il container: lo fa il passo 6, cosi' un solo recreate
+            # applica anche l'eventuale tag nuovo di habapp. Se non va, i servizi
+            # gia' ripartiti restano alla versione nuova: l'aggiornamento finisce
+            # parziale e il codice si riprova al prossimo.
+            if apply_code:
+                code_installed, code_error = self._install_habapp_code(target_code)
+
+            # 6) HABApp: per il tag nuovo, per il codice nuovo o per tutti e due
+            if "habapp" in recreate_targets or (code_installed and self._habapp_enabled()):
+                self.status.state = ReleaseUpdateState.RECREATING
+                self.status.step = "habapp"
+                self.status.message = "Riavvio di HABApp..."
+                self._recreate_in_order(["habapp"], recreated, touched)
+
+            # 7) migrazioni post, solo upgrade completo (codice HABApp compreso)
+            if migrate and not code_error:
                 self.status.state = ReleaseUpdateState.MIGRATING_POST
                 self.status.message = "Finalizzazione (migrazioni post)..."
                 prev = current
@@ -745,17 +789,25 @@ class ReleaseManager:
 
         except Exception as exc:
             logger.error("Aggiornamento fallito: %s", exc)
-            self._rollback(prev_images)
+            kept = self._rollback(prev_images, keep=recreated, touched=touched)
             if code_installed:
                 self._rollback_code(target_code["version"], prev_code)
-            self._fail(
-                f"Aggiornamento fallito: {exc}. Tag immagine e codice HABApp "
-                f"ripristinati. Backup disponibile per ripristino manuale."
-            )
+            parts = [f"Aggiornamento fallito: {exc}."]
+            if any(s not in kept for s in prev_images):
+                parts.append("Tornati alla versione di prima i servizi non ancora ripartiti.")
+            if kept:
+                # Un OpenHAB che ha gia' aggiornato l'userdata non torna indietro:
+                # sarebbe un downgrade (Redmine #1184).
+                parts.append(f"Restano alla versione nuova, gia' ripartiti: {', '.join(kept)}.")
+            if code_installed:
+                parts.append("Codice HABApp ripristinato.")
+            parts.append("Backup disponibile per ripristino manuale.")
+            self._fail(" ".join(parts))
             return self.status
 
         applied = list(pending) + list(idle) + ([HABAPP_CODE] if code_installed else [])
-        status = self._complete(latest, target_images, target_code, applied, backup_note)
+        status = self._complete(latest, target_images, target_code, applied, backup_note,
+                                code_error)
         if pending:
             self._launch_cleanup()
         return status
@@ -792,6 +844,7 @@ class ReleaseManager:
         target_code: Optional[dict],
         applied: list[str],
         backup_note: str = "",
+        code_error: str = "",
     ) -> ReleaseUpdateStatus:
         """Chiude un apply riuscito. Il marker avanza solo se TUTTE le immagini
         della release ora combaciano E la versione del codice HABApp bersaglio
@@ -800,11 +853,20 @@ class ReleaseManager:
             self.cfg.config.services[svc].image == img
             for svc, img in target_images.items()
         )
-        code_ok = target_code is None or self._installed_code_version() == target_code["version"]
+        # Il provisioning scrive la versione deployata anche quando si ferma
+        # sul token: per il codice conta l'esito dell'installazione.
+        code_ok = not code_error and (
+            target_code is None or self._installed_code_version() == target_code["version"])
         if images_ok and code_ok:
             self.cfg.set_release(latest)
             self.status.current_release = latest
             done_msg = f"Aggiornamento completato: sistema alla versione {latest}{backup_note}"
+        elif code_error:
+            done_msg = (
+                f"Aggiornamento parziale: i servizi sono aggiornati, il codice HABApp "
+                f"{target_code['version'] if target_code else ''} no ({code_error}). "
+                f"Riprova l'aggiornamento: i servizi sono gia' a posto, manca il codice.{backup_note}"
+            )
         else:
             done_msg = (
                 "Aggiornamento parziale completato. Alcuni software non sono stati "
@@ -823,14 +885,23 @@ class ReleaseManager:
     # Rollback / fail helpers
     # ------------------------------------------------------------------
 
-    def _rollback(self, prev_images: dict[str, str]) -> None:
-        """Riporta i tag immagine ai valori pre-apply e ricrea i servizi."""
+    def _rollback(self, prev_images: dict[str, str], keep: list[str],
+                  touched: list[str]) -> list[str]:
+        """Riporta i tag immagine ai valori pre-apply, tranne quelli dei servizi
+        in ``keep``: gia' ripartiti sani sulla versione nuova. OpenHAB a quel
+        punto ha gia' aggiornato l'userdata, e rimetterlo alla versione di prima
+        sarebbe un downgrade (Redmine #1184). Si ricrea solo chi e' stato toccato
+        (``touched``): gli altri girano ancora con l'immagine di prima, e
+        ricrearli sarebbe un fermo in piu' per niente. Ritorna quelli rimasti."""
+        back = {svc: img for svc, img in prev_images.items() if svc not in keep}
         try:
-            changed = self.cfg.set_service_images(prev_images)
-            for name in [s for s in self.cfg.get_startup_order() if s in changed]:
+            changed = self.cfg.set_service_images(back)
+            for name in [s for s in self.cfg.get_startup_order()
+                         if s in changed and s in touched]:
                 self.docker.recreate_service(name)
         except Exception as exc:
             logger.error("Rollback parzialmente fallito: %s", exc)
+        return [svc for svc in prev_images if svc in keep]
 
     def _rollback_code(self, new_version: str, prev_version: str) -> None:
         """Annulla l'installazione del codice HABApp appena spacchettato: rimuove

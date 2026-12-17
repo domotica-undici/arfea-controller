@@ -478,8 +478,21 @@ Più semplice ancora, dal PC: `./script/ripara-controller.sh --centralina <alias
    senza download né riavvio, e la scarica quando lo si accende. Se cambiano solo
    servizi spenti, l'aggiornamento non fa nemmeno il backup.
 3. Premi **"Applica aggiornamento"**. Sequenza: backup → (migrazioni) → pull nuove
-   immagini → riavvio servizi aggiornati → verifica ripartenza → pulizia del disco.
-   In caso di problema fa **rollback** dei tag (e la pulizia non parte).
+   immagini → riavvio dei servizi aggiornati, OpenHAB per primo → codice HABApp →
+   riavvio di HABApp → verifica ripartenza → pulizia del disco (dal controller 1.9.13,
+   Redmine #1184). Prima il codice HABApp si installava con OpenHAB appena riavviato
+   dal backup: per coniare il token di HABApp serve la console di OpenHAB, che non
+   rispondeva, e l'aggiornamento si fermava tutto, anche dove HABApp era spento.
+   - Il token di HABApp si conia solo se HABApp è **acceso** e il suo `config.yml`
+     non ne ha uno; prima si aspetta OpenHAB fino a 15 minuti. Con HABApp spento il
+     token lo conia l'accensione.
+   - Se il codice HABApp non si installa (OpenHAB non pronto, download fallito), i
+     servizi restano aggiornati e l'aggiornamento finisce **parziale**: la release non
+     risulta installata, e un nuovo «Applica» rifà solo il codice.
+   - Se un servizio non riparte, torna alla versione di prima lui e chi non era
+     ancora ripartito; quelli già ripartiti restano alla nuova (OpenHAB ha già
+     aggiornato la sua userdata: tornare indietro sarebbe un downgrade). La pulizia
+     non parte.
 4. **Segui l'avanzamento nella stessa card** (dal controller 1.8.3). Compare una riga
    *"Aggiornamento in corso"* con la fase (backup, scaricamento, riavvio, …), la
    percentuale, una barra e il dettaglio (versione di destinazione, componente, ora
@@ -2007,7 +2020,7 @@ aperta in arancione.
 | **Stato** | *Da guardare*: gli avvisi che chiedono attenzione (servizio fermo, aggiornamento disponibile o in corso, scelta in sospeso, backup non riuscito, rete da sistemare, HABApp senza token, porta seriale mappata con un nome che può cambiare al riavvio o che manca, servizio spento col container ancora lì, rete Zigbee predefinita); un tocco porta alla sezione giusta. Poi i servizi, dati della centralina e IP, riavvio del sistema operativo. |
 | **Impianto** | HABApp (funzioni attive), configurazione dell'impianto (`params/*.yml`), porte seriali dei dispositivi, rete Zigbee (con zigbee2mqtt acceso: rete propria o predefinita, rete nuova su richiesta, §6.6), telefono di emergenza. |
 | **Rete** | LAN, wifi, access point di emergenza; installazione di NetworkManager se manca. |
-| **Aggiornamenti** | Versioni dei software (release certificate, con avanzamento e scelta *continua senza backup / ferma*), controller, pacchetto addon offline. |
+| **Aggiornamenti** | Versioni dei software (release certificate, con avanzamento e scelta *continua senza backup / ferma*), **Software installato** (dal 1.9.13: versione di ogni servizio letta dall'immagine che gira, «da ricreare» se in `arfea.yml` ce n'è un'altra, codice HABApp, controller, sistema operativo, modello, kernel, Docker), controller, pacchetto addon offline. |
 | **Backup** | Backup manuale, ripristino dell'ultimo backup della centralina (l'unico che resta e l'unico che si ripristina; dal 1.9.0 non si scarica), destinazione WebDAV (URL, utente, password). |
 
 Un pallino sulla sezione (arancione = da guardare, rosso = problema) segnala dove
@@ -2067,6 +2080,7 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
 | GET | `/api/services/{n}/logs?lines=80` | Ultime righe del log del container (massimo 500); solo con la chiave completa |
 | PUT | `/api/services/{n}/enable` · `/disable` | Abilita / disabilita (+dipendenze) |
 | GET | `/api/system/network` · `/api/system/info` | Rete / hostname, uptime, versione |
+| GET | `/api/system/versions` | Software installato: per ogni servizio immagine di `arfea.yml`, immagine del container, versione e `to_recreate`; codice HABApp, controller, sistema operativo, modello, kernel, Docker (dal 1.9.13) |
 | POST | `/api/system/reboot` | Riavvia l'OS |
 | POST | `/api/system/update` | Self-update del controller |
 | GET/POST | `/api/system/releases/check` · `/apply` · `/status` | Aggiornamento immagini |
@@ -2701,8 +2715,13 @@ accettano SSH solo con la chiave, e le chiavi stanno sul PC.
   mano: `docker stop openhab`, cancellare `/opt/docker_store/openhab/userdata/cache` e
   `/opt/docker_store/openhab/userdata/tmp`, `docker start openhab`; la REST torna in
   un paio di minuti. Di norma cache e tmp non si toccano mai (#277).
-- **Upgrade fallito** → lo stato riporta l'errore, i tag immagine vengono
-  ripristinati e resta un backup: `POST /api/backup/restore?backup_name=...`.
+- **Upgrade fallito** → lo stato riporta l'errore e dice quali servizi sono tornati
+  alla versione di prima e quali restano alla nuova (già ripartiti, dal 1.9.13). Resta
+  il backup: si ripristina l'ultimo dalla Web UI (sezione Backup).
+- **Upgrade parziale col motivo del codice HABApp** (dal 1.9.13) → i servizi sono
+  aggiornati, il codice HABApp no. Si guarda il motivo nella riga dell'aggiornamento
+  (di solito OpenHAB non pronto entro 15 minuti) e si preme di nuovo «Applica»: rifà
+  solo il codice.
 - **L'upgrade "torna indietro" da solo (downgrade)** → risolto dalla 1.4.0. Prima,
   se OpenHAB al primo avvio impiegava più del timeout a diventare `healthy`, il
   rollback lo scambiava per fallimento. Ora un container che **gira** ma non è

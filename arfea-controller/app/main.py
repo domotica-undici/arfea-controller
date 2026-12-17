@@ -32,7 +32,7 @@ from .habapp_manager import HABAppManager, last_provision as habapp_last_provisi
 from .host_network import HostNetworkManager, ap_lan_conflict
 from .lan_guard import LanGuard
 from .release_manager import ReleaseManager
-from . import heal, ota_install, ota_signature, semantic_cards, ttyaml1
+from . import heal, ota_install, ota_signature, semantic_cards, ttyaml1, versions
 from .vpn_cert import VpnCertWatch
 from .models import (
     AccessPointUpdate,
@@ -59,6 +59,7 @@ from .models import (
     ServiceLanOpen,
     ServiceStatus,
     SystemInfo,
+    VersionsInfo,
     WifiConnectRequest,
     NmInstallRequest,
     ReleaseDecisionRequest,
@@ -717,7 +718,20 @@ logger = logging.getLogger(__name__)
 #          l'evento del valore di default scritto all'avvio non arriva piu' a
 #          chi l'ha scritto (#1155). Sulle nuove installazioni (template)
 #          OpenHAB 5.2.5 e HABApp 26.12.0 (#1160, #1182).
-VERSION = "1.9.12"
+#   1.9.13 Aggiornamento di versione: prima ripartono OpenHAB e gli altri
+#          servizi, poi si installa il codice HABApp e per ultimo riparte
+#          HABApp. Il token di HABApp si conia solo se HABApp e' acceso, e
+#          aspettando OpenHAB fino a 15 minuti. Prima il codice si installava
+#          con OpenHAB appena riavviato dal backup: la console non rispondeva e
+#          l'aggiornamento si fermava tutto, anche dove HABApp era spento. Se il
+#          codice non va, l'aggiornamento finisce parziale; se un servizio non
+#          riparte, quelli gia' ripartiti non tornano alla versione di prima
+#          (OpenHAB ha gia' aggiornato l'userdata), e si ricrea solo chi e'
+#          stato toccato (#1184). Card «Software installato» nella sezione
+#          Aggiornamenti e GET /api/system/versions: versione di ogni servizio
+#          dall'etichetta dell'immagine in uso, codice HABApp, controller,
+#          sistema operativo, modello, kernel e Docker (#1186).
+VERSION = "1.9.13"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -1470,6 +1484,15 @@ def ttyaml1_status():
     used_by, overlay, pending_kernel. Solo lettura: la correzione e'
     script/ripara-ttyaml1.sh, lanciato dal PC."""
     return ttyaml1.check(config_manager)
+
+
+@app.get("/api/system/versions", response_model=VersionsInfo, dependencies=[Depends(verify_api_key)])
+def system_versions():
+    """Software installato (Redmine #1186): per ogni servizio l'immagine di
+    arfea.yml, quella del container e la versione vera (etichetta OCI
+    dell'immagine, se no il tag); codice HABApp, controller, sistema operativo,
+    modello, kernel e Docker dell'host. Solo lettura."""
+    return versions.collect(config_manager, docker_manager, habapp_manager, VERSION, _host_root())
 
 
 @app.get("/api/system/serial-devices/warnings", dependencies=[Depends(verify_api_key)])

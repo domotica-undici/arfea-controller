@@ -522,3 +522,29 @@ class SystemInfo(BaseModel):
     # "1.5.x" non farebbe che invecchiare e, se mai usato, mentire.
     version: str = ""
     uptime: str = ""
+
+
+class ServiceVersion(BaseModel):
+    """Versione di un servizio (Redmine #1186)."""
+    name: str
+    enabled: bool = False
+    state: str = ""               # running, exited, ... "" senza container
+    image: str = ""               # l'immagine scritta in arfea.yml
+    running_image: str = ""       # quella con cui e' nato il container
+    version: str = ""             # dall'etichetta dell'immagine in uso, o dal tag
+    to_recreate: bool = False     # il container gira con un'immagine diversa da arfea.yml
+
+
+class VersionsInfo(BaseModel):
+    """Software installato sulla centralina (Redmine #1186)."""
+    controller: str = ""
+    python: str = ""
+    release: str = ""             # ultima release applicata per intero
+    habapp_code: str = ""         # codice HABApp in uso
+    habapp_code_on_board: str = ""  # codice HABApp arrivato col controller
+    host_os: str = ""
+    host_model: str = ""
+    kernel: str = ""
+    docker: str = ""
+    architecture: str = ""
+    services: list[ServiceVersion] = Field(default_factory=list)

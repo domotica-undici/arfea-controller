@@ -536,6 +536,14 @@ class HABAppManager:
         dst = dest / "config.yml"
         if self._read_token(dst):
             return (True, "")
+        if not self.cfg.resolve_effective_enabled().get("habapp", False):
+            # HABApp spento: il token serve solo a un HABApp che gira, e coniarlo
+            # vuole la console di OpenHAB. Nell'aggiornamento di versione OpenHAB
+            # puo' essere appena ripartito, e l'aggiornamento si fermava per un
+            # token che nessuno avrebbe usato (Redmine #1184). config.yml e token
+            # li prepara il provisioning all'accensione (create_and_start).
+            logger.info("HABApp spento: config.yml e token si preparano quando lo si accende")
+            return (True, "")
 
         template = src / "config.yml"
         if not template.is_file():

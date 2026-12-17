@@ -432,6 +432,11 @@
             </div>
             <p class="hint">Puoi aggiornare un solo software: spunta solo quello (es. <b>openhab</b>) e premi &laquo;Aggiorna selezionati&raquo;.</p>
           </div>
+          <div class="card span-2">
+            <h2>Software installato</h2>
+            <p class="card-sub">Le versioni che girano adesso. Per i servizi conta l'immagine del container: &laquo;da ricreare&raquo; vuol dire che in configurazione ce n'&egrave; un'altra, che parte solo ricreando il servizio.</p>
+            <div id="versionsInfo">Caricamento...</div>
+          </div>
           <div class="card">
             <h2>Controller</h2>
             <div class="info-row"><span class="info-label">Versione in uso</span><span id="ctrlVersion">&hellip;</span></div>
@@ -568,6 +573,7 @@ function showTab(name) {
   window.scrollTo(0, 0);
   if (name === 'backup') { loadBackups(); loadWebdav(); }
   if (name === 'aggiornamenti' && !relPolling && Date.now() - lastRelCheck > 5 * 60 * 1000) checkReleases();
+  if (name === 'aggiornamenti') refreshVersions();
 }
 
 window.addEventListener('hashchange', function() { showTab(location.hash.slice(1)); });
@@ -1363,6 +1369,47 @@ function refreshSystem() {
     document.getElementById('systemInfo').innerHTML = html;
     document.getElementById('hdrInfo').textContent = info.hostname + ' · controller ' + info.version;
     document.getElementById('ctrlVersion').textContent = info.version;
+  });
+}
+
+// Software installato (Redmine #1186): GET /system/versions, solo lettura
+function refreshVersions() {
+  apiGet('/system/versions').then(function(v) {
+    var row = function(label, value) {
+      return '<div class="info-row"><span class="info-label">' + label + '</span><span>' + value + '</span></div>';
+    };
+    var sub = function(text) {
+      return '<p class="card-sub" style="margin:14px 0 2px; font-weight:600">' + text + '</p>';
+    };
+    var muted = function(text) { return ' <span class="hint">' + esc(text) + '</span>'; };
+    var html = sub('Controller');
+    html += row('Controller', '<b>' + esc(v.controller) + '</b>' + (v.python ? muted('Python ' + v.python) : ''));
+    html += row('Release applicata', v.release ? esc(v.release) : '<span class="hint">nessuna</span>');
+    var code = v.habapp_code ? '<b>' + esc(v.habapp_code) + '</b>' : '<span class="hint">non installato</span>';
+    if (v.habapp_code_on_board && v.habapp_code_on_board !== v.habapp_code) code += muted('a bordo ' + v.habapp_code_on_board);
+    html += row('Codice HABApp', code);
+    html += sub('Servizi');
+    (v.services || []).forEach(function(s) {
+      var label = esc(s.name) + (s.enabled ? '' : ' <span class="badge badge-off">spento</span>');
+      var val;
+      if (!s.state) {
+        val = '<span class="hint">nessun container</span>' + muted(s.image);
+      } else {
+        val = (s.version ? '<b>' + esc(s.version) + '</b>' : '<span class="hint">versione non indicata</span>') + muted(s.running_image || s.image);
+        var stati = { exited: 'fermo', created: 'mai partito', restarting: 'in riavvio', paused: 'in pausa', dead: 'guasto' };
+        if (s.state !== 'running') val += ' <span class="badge badge-stopped">' + esc(stati[s.state] || s.state) + '</span>';
+        if (s.to_recreate) val += ' <span class="badge badge-other" title="in configurazione: ' + esc(s.image) + '">da ricreare</span>';
+      }
+      html += row(label, val);
+    });
+    html += sub('Centralina');
+    html += row('Sistema operativo', esc(v.host_os || 'n/d'));
+    if (v.host_model) html += row('Modello', esc(v.host_model));
+    html += row('Kernel', esc(v.kernel || 'n/d') + (v.architecture ? muted(v.architecture) : ''));
+    html += row('Docker', esc(v.docker || 'n/d'));
+    document.getElementById('versionsInfo').innerHTML = html;
+  }).catch(function() {
+    document.getElementById('versionsInfo').innerHTML = '<div class="status-bar status-failed">Versioni non lette</div>';
   });
 }
 
@@ -2233,6 +2280,7 @@ function pollReleaseStatus() {
         document.getElementById('btnRelCheck').disabled = false;
         document.getElementById('btnRelCheck').textContent = 'Controlla aggiornamenti';
         refreshServices();
+        refreshVersions();
       }
     });
   };

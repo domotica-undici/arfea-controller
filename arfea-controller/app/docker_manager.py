@@ -529,6 +529,22 @@ class DockerManager:
                 return False
             time.sleep(5)
 
+    def wait_openhab_ready(self, timeout: int = 900) -> bool:
+        """OpenHAB pronto per la console, anche appena ricreato su una versione
+        nuova, che aggiorna l'userdata e ci mette anche piu' di 10 minuti.
+
+        Prima la salute del container, che costa un docker inspect, poi la
+        console: ogni prova della console lancia un client Java, e su una C4
+        impegnata ad aggiornare OpenHAB non la si lancia ogni 5 secondi per un
+        quarto d'ora (Redmine #1184)."""
+        deadline = time.monotonic() + timeout
+        svc = self.cfg.config.services.get("openhab")
+        if svc is not None and svc.healthcheck is not None:
+            if not self._wait_healthy(svc.container_name, timeout=timeout):
+                logger.warning("OpenHAB non healthy entro %ss", timeout)
+                return False
+        return self.wait_karaf_ready(timeout=max(60, int(deadline - time.monotonic())))
+
     def mint_oh_token(self, purpose: str = "arfea", wait: int = 120) -> tuple[str, str]:
         """Conia un API token admin OpenHAB. Ritorna (token, errore).
 
