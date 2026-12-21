@@ -1,6 +1,6 @@
 #!/bin/bash
 ###############################################################################
-# Sicurezza delle centraline, dal PC, per la flotta (Redmine #776, #779, #797, #799, #802, #807, #825).
+# Sicurezza delle centraline, dal PC, per la flotta (Redmine #776, #779, #797, #799, #802, #807, #825, #1239).
 #
 #   ./script/sicurezza-centraline.sh aggiornamenti <bersagli> [--apply]
 #   ./script/sicurezza-centraline.sh aggiornamenti <bersagli> --rollback [--apply]
@@ -8,6 +8,7 @@
 #   ./script/sicurezza-centraline.sh password-openhab <bersagli> [--apply]
 #   ./script/sicurezza-centraline.sh cestini <bersagli> [--apply]
 #   ./script/sicurezza-centraline.sh servizi-vecchi <bersagli> [--forza] [--apply]
+#   ./script/sicurezza-centraline.sh chiavi-vpn <bersagli> [--apply]
 #   ./script/sicurezza-centraline.sh oh2 <bersagli> [--parte pacchetto|log4j|nginx|firewall] [--apply]
 #   ./script/sicurezza-centraline.sh oh2 <bersagli> --parte nginx|firewall --togli [--apply]
 #
@@ -41,6 +42,11 @@
 # servizi-vecchi: Samba e ser2net via da tutte le centraline (#807). La prova a
 #   vuoto dice chi li usa adesso; con --apply config salvate, servizi spenti,
 #   pacchetti tolti. Uno con un client collegato si salta (--forza: lo stesso).
+# chiavi-vpn: la config OpenVPN con dentro le chiavi, leggibile da ogni utente della
+#   centralina (#1239). Senza --apply elenca i file con chiavi in /etc/openvpn e i
+#   permessi, e le copie della config altrove (conf/scripts di OpenHAB, home), con
+#   detto se la chiave e' quella in uso. Con --apply mette a root:root 600 i file di
+#   /etc/openvpn; la VPN non si ferma ne' si riavvia. Le copie non le tocca mai.
 # oh2: pacchetto di sicurezza per le centraline con OpenHAB 2 nativo, senza
 #   controller (lo fa script/sicurezza-oh2.sh sull'host, #802). pacchetto (il
 #   default) fa con un solo riavvio di OpenHAB: log4j (Log4Shell, #806), nginx
@@ -70,10 +76,10 @@ ASK_SUDO=false; CONTINUA=false; SSHCFG=""
 PARTI_OH2=(pacchetto log4j nginx firewall); PARTI=(); FORZA=false; TOGLI=false
 
 uso() {
-  sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
   echo "altre opzioni: --inventario FILE, --chiedi-sudo, --continua, --ssh-config FILE"
 }
-case "$CMD" in aggiornamenti|rilievo|password-openhab|cestini|servizi-vecchi|oh2) ;; -h|--help) uso; exit 0 ;; *) uso; exit 1 ;; esac
+case "$CMD" in aggiornamenti|rilievo|password-openhab|cestini|servizi-vecchi|chiavi-vpn|oh2) ;; -h|--help) uso; exit 0 ;; *) uso; exit 1 ;; esac
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --centralina) [[ -n "${2:-}" ]] || { echo "--centralina vuole il nome dell'inventario"; exit 1; }; CENTRALINE+=("$2"); shift ;;
@@ -234,6 +240,8 @@ case "$CMD:$APPLY:$ROLLBACK" in
   cestini:true:*) echo "APPLY: cancello le cartelle .deleted" ;;
   servizi-vecchi:false:*) echo "PROVA A VUOTO: Samba e ser2net, non tolgo niente (--apply per toglierli)" ;;
   servizi-vecchi:true:*) echo "APPLY: tolgo Samba e ser2net$($FORZA && echo ', anche se qualcuno e'"'"' collegato')" ;;
+  chiavi-vpn:false:*) echo "PROVA A VUOTO: chiavi della VPN leggibili da altri, non cambio niente (--apply per chiuderle)" ;;
+  chiavi-vpn:true:*) echo "APPLY: file con chiavi di /etc/openvpn a root:root 600, la VPN resta accesa; le copie altrove non le tocco" ;;
   oh2:false:*) echo "PROVA A VUOTO: pacchetto OpenHAB 2 (${PARTI[*]}), non cambio niente (--apply per applicarlo)" ;;
   oh2:true:*) if $TOGLI; then echo "APPLY: tolgo ${PARTI[*]} e rimetto com'era"; else echo "APPLY: pacchetto OpenHAB 2 (${PARTI[*]}); OpenHAB si riavvia dove serve"; fi ;;
   aggiornamenti:false:false) echo "PROVA A VUOTO: non tocco niente (--apply per attivare gli aggiornamenti di sicurezza)" ;;
@@ -321,6 +329,8 @@ for i in "${!T_LABEL[@]}"; do
     out+="ESITO|$s|$agg"
   elif [[ $CMD == servizi-vecchi ]]; then
     if $APPLY; then out=$(remoto "$i" 900 servizi-vecchi togli "$($FORZA && echo forza)"); else out=$(remoto "$i" 300 servizi-vecchi rilievo); fi
+  elif [[ $CMD == chiavi-vpn ]]; then
+    if $APPLY; then out=$(remoto "$i" 600 chiavi-vpn applica); else out=$(remoto "$i" 600 chiavi-vpn rilievo); fi
   elif [[ $CMD == cestini ]]; then
     if $APPLY; then out=$(remoto "$i" 900 cestini cancella); else out=$(remoto "$i" 600 cestini rilievo); fi
   elif $ROLLBACK; then

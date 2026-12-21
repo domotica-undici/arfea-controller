@@ -1251,7 +1251,8 @@ chiavetta funziona: zwave-js-ui resta spento (e mosquitto, se serviva solo a lui
 chiavetta si mappa nel container di OpenHAB per `/dev/serial/by-id` come `/dev/ttyACM0`
 (Web UI del controller, Dispositivi di openhab) e il controller è una thing
 `zwave:serial_zstick`. Vale finché non si trova una versione di zwave-js-ui che regge; su un
-sistema a 32 bit (armv7) non è stato provato.
+sistema a 32 bit (armv7) non è stato provato. Poi si mettono il controllo della
+chiavetta e l'heal spento ([§6.12](#612-z-wave-col-binding-di-openhab)).
 
 **La rete resta a Raspberry Pi OS.** Raspberry Pi OS ha già NetworkManager, col suo
 profilo DHCP automatico: il controller non gestisce la rete della Raspberry. Il setup
@@ -1691,6 +1692,9 @@ riporta a WARN.
 > controllato che nessun widget o regola li usi (Redmine #519).
 
 ### 6.5 Z-Wave JS UI (opzionale, porta 8091)
+Dove la chiavetta è del binding Z-Wave di OpenHAB, e zwave-js-ui non c'è, vale il
+[§6.12](#612-z-wave-col-binding-di-openhab).
+
 Nella pagina di onboarding:
 - porta = `/dev/zwave`
 - host broker MQTT = `mosquitto`
@@ -1999,6 +2003,86 @@ del gas, Redmine #813). Subito: `sudo eject /dev/sr0`, poi create_ap riparte da 
 i riavvii: `sudo apt-get install --no-install-recommends usb-modeswitch
 usb-modeswitch-data`, che ha la regola udev per `0bda:1a2b`.
 
+### 6.12 Z-Wave col binding di OpenHAB
+
+Alcuni impianti non usano zwave-js-ui: la chiavetta è collegata al binding Z-Wave di
+OpenHAB (thing `zwave:serial_zstick`). Sono le centraline con OpenHAB 2 nativo, le
+Raspberry 3 ([§4.9](#49-raspberry-pi-col-controller)) e alcuni impianti migrati. Lì
+servono due cose, e le mette dal PC lo stesso script,
+[script/chiavetta-zwave.py](script/chiavetta-zwave.py) (anche dallo Script Hub). Dove c'è
+zwave-js-ui lo script dice «non serve» e non tocca niente.
+
+**1. Il controllo della chiavetta ogni 30 minuti** (Redmine #1231). La chiavetta può
+smettere di trasmettere mentre in OpenHAB i moduli restano ONLINE: su un impianto il
+riscaldamento è rimasto fermo senza nessun avviso. Ai minuti 7 e 37 il controllo chiama
+quattro moduli a corrente:
+
+- se uno risponde, la chiavetta funziona e non succede niente;
+- se nessuno risponde per 12 minuti, scrive un avviso e riprova al giro dopo. Tanta
+  pazienza serve: con dei moduli muti la chiavetta può restare occupata per minuti, e poi
+  torna da sola;
+- al secondo giro fallito di fila fa la ricerca Z-Wave (un minuto) e, se non basta,
+  riavvia OpenHAB;
+- se la chiavetta non prende più nemmeno i dati dalla porta USB, riavvia OpenHAB subito,
+  senza ricerca: lì la ricerca resterebbe ferma anche lei;
+- se il ripristino non riesce, i tentativi si diradano: 3, 3, 6, 12, 24, 72, 168 ore.
+
+| OpenHAB | Che cosa si installa |
+|---|---|
+| 4 e 5 in docker | la regola `zwave_chiavetta.js` in `openhab/conf/automation/js`. Il riavvio di OpenHAB lo chiede al controller; dove il controller non c'è lo fa l'host con `arfea-riavvia-openhab.path` |
+| 2 nativo | lo script `/usr/local/sbin/arfea-zwave-chiavetta`, col servizio e il timer `arfea-zwave-chiavetta` |
+
+```bash
+# sul PC, nella cartella del repo
+python3 script/chiavetta-zwave.py stato --tutte                               # sola lettura
+python3 script/chiavetta-zwave.py installa --centralina <centralina>          # prova a vuoto
+python3 script/chiavetta-zwave.py installa --centralina <centralina> --apply  # installa e fa subito un controllo vero
+python3 script/chiavetta-zwave.py togli --centralina <centralina> --apply
+```
+
+Nei primi 15-20 minuti dopo un avvio di OpenHAB non si controlla e non si installa: il
+binding sta ancora interrogando i moduli. Che cosa ha fatto si legge sulla centralina:
+
+```bash
+# OpenHAB 4 e 5
+sudo grep 'Z-Wave:' /opt/docker_store/openhab/userdata/logs/openhab.log
+# OpenHAB 2
+sudo journalctl -u arfea-zwave-chiavetta
+sudo /usr/local/sbin/arfea-zwave-chiavetta --prova
+```
+
+Una chiavetta che torna con un altro nome (`/dev/ttyACM1` al posto di `/dev/ttyACM0`) il
+controllo non la recupera, perché il riavvio di OpenHAB non basta: si riavvia la
+centralina (Redmine #1232).
+
+Una chiavetta che si blocca di nuovo pochi minuti dopo ogni riavvio va staccata e
+riattaccata a mano, con OpenHAB fermo: dal PC non le si può togliere corrente, e se lo fa
+ancora va cambiata. Per capire se è lei, sulla centralina:
+
+```bash
+# «tty_wait_until_sent» che resta lì per più di un minuto: la chiavetta non prende i dati
+sudo sh -c 'grep -l tty_wait_until_sent /proc/[0-9]*/task/*/wchan 2>/dev/null'
+```
+
+Dopo un riavvio di OpenHAB il binding interroga da capo tutti i moduli. Con più di 40
+moduli può volerci qualche ora, e intanto i comandi arrivano con qualche secondo di
+ritardo: su questi impianti OpenHAB si riavvia solo se serve.
+
+**2. L'heal notturno spento** (Redmine #1234). Ogni notte alle 2 il binding chiede a ogni
+modulo i suoi vicini. Con un modulo che non risponde riprova senza fermarsi mai, e ogni
+tentativo occupa la chiavetta fino a 75 secondi: con più moduli muti i comandi di casa
+arrivano in ritardo tutto il giorno. Si mette `heal_time=-1` sulla chiavetta. I tentativi
+già partiti finiscono solo riavviando OpenHAB: lo fa `--riavvia`, e solo dove ce ne sono.
+
+```bash
+# sul PC, nella cartella del repo
+python3 script/chiavetta-zwave.py heal --tutte                                          # prova a vuoto
+python3 script/chiavetta-zwave.py heal --centralina <centralina> --riavvia --apply
+```
+
+La copia dei thing di prima resta in `/var/backups/arfea-chiavetta-zwave/`. Se la chiavetta
+è definita in un file `.things`, `heal_time=-1` si scrive lì a mano.
+
 ---
 
 ## 7. Interfaccia web e API REST
@@ -2306,7 +2390,8 @@ d'emergenza va solo al numero configurato.
 - [ ] Credenziali WebDAV configurate, da Web UI → *Backup* o in `arfea.yml` (o
       vuote per disabilitare l'upload)
 - [ ] Porta 8888 **non** esposta su internet (no port forwarding)
-- [ ] OpenVPN/WireGuard configurato per l'accesso remoto
+- [ ] OpenVPN/WireGuard configurato per l'accesso remoto, con la config solo di root
+      (§9.3, «Chiavi della VPN»)
 - [ ] `update_url` punta a un server **fidato** (il tarball viene estratto ed
       eseguito) e non è vuoto: senza, la centralina non riceve più l'OTA
 - [ ] Con zigbee2mqtt: rete Zigbee propria, non quella predefinita (Web UI →
@@ -2441,6 +2526,17 @@ Per ogni host segnala:
 - **servizi `openvpn@<nome>` abilitati senza il loro file di config**: ripartono
   all'infinito e riempiono il journal. Si spengono con
   `sudo systemctl disable --now openvpn@<nome>`;
+- **chiavi della VPN leggibili da tutti**: file con chiavi in `/etc/openvpn` che non
+  sono solo di root (Redmine #1239). Si chiudono con l'azione `chiavi-vpn`, qui sotto;
+- **regole che mettono il valore di un item in un comando di sistema** senza
+  controllarlo (Redmine #1242): chi scrive l'item (dal cloud; con OpenHAB 2 anche dalla
+  LAN, senza password) fa eseguire comandi suoi. Si corregge la regola a mano, come in
+  «Valori degli item nei comandi», qui sotto;
+- **item con dentro la chiave del cloud o una password** (Redmine #1243): il rilievo
+  confronta il valore degli item coi segreti che stanno sulla centralina e stampa solo i
+  nomi. Si tolgono come in «Niente segreti negli item», qui sotto;
+- **regole con una password di accesso in chiaro** (`sshpass`), anche nelle copie
+  automatiche di `userdata/jsondb/backup` (Redmine #1243);
 - sistema fuori supporto e aggiornamenti automatici di serie senza esclusioni;
 - **inode di `/`** in uso (Redmine #845): sopra l'80% è un problema. Su un impianto li
   aveva finiti la posta di cron (809.818 file), con 4,7 GB ancora liberi, e apt si è
@@ -2470,7 +2566,7 @@ esempio `./script/pulizia-post-migrazione.sh --centralina <alias ssh> --nativo` 
 vuoto), poi lo stesso con `--apply`.
 
 Le correzioni si decidono impianto per impianto: in produzione si avvisa, non si
-tocca. Per due problemi c'è un'azione dello stesso script, con la prova a vuoto
+tocca. Per tre problemi c'è un'azione dello stesso script, con la prova a vuoto
 per default.
 
 #### Password banali di OpenHAB
@@ -2523,6 +2619,96 @@ quello che sta sotto `conf/` e il backup se la porta dietro. Su un impianto in
 `/var/lib/openhab*` e `/srv`. La prova a vuoto dice per ognuna quanti file,
 quanto pesa, se ci sono chiavi private, e i cinque file più recenti. Con
 `--apply` le cancella e lo scrive nel journal (`journalctl -t arfea-sicurezza`).
+
+#### Chiavi della VPN
+
+```bash
+./script/sicurezza-centraline.sh chiavi-vpn --tutte                  # prova a vuoto
+./script/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply
+```
+
+La config del client OpenVPN (`/etc/openvpn/arfea.conf`) ha dentro la chiave privata
+della centralina e la chiave `tls-crypt`, che è una sola per tutta la VPN. Chi le legge
+può entrare nella VPN al posto della centralina. Copiata a mano, la config resta
+leggibile da ogni utente (644), e spesso è di `arfea`, `pi` o `openhab` (Redmine #1239).
+Chi la può anche scrivere fa eseguire comandi da root al riavvio della VPN.
+
+La prova a vuoto dice, per ogni file con chiavi in `/etc/openvpn`, permessi e
+proprietario, e se la chiave è quella in uso. Poi elenca le **copie** della config fuori
+da lì: di solito in `conf/scripts` di OpenHAB, dove la lascia il rinnovo del certificato,
+nelle copie di `jsondb` e nelle home. Le chiavi non si stampano mai. Con `--apply`:
+- i file con chiavi di `/etc/openvpn` diventano di root, con permessi 600. Il contenuto
+  non cambia, e com'erano prima resta nel journal (`journalctl -t arfea-sicurezza`);
+- la VPN non si ferma e non si riavvia. Dopo una caduta della linea si ricollega come
+  prima: OpenVPN legge la config da root solo quando parte;
+- le copie **non si toccano**: si guardano e si tolgono a mano, impianto per impianto.
+  Finché ci sono, la chiave resta leggibile da lì;
+- un file che la VPN dopo non potrebbe più leggere non si tocca, e il riepilogo lo dice:
+  servizio che non parte da root (`User=`), o chiavi in un file a parte con `user` e
+  senza `persist-key`.
+
+Per mettere una config VPN su una centralina, o cambiarla, dal PC:
+
+```bash
+scp arfea.conf <utente>@<IP_CENTRALINA>:/home/<utente>/arfea.conf
+ssh -t <utente>@<IP_CENTRALINA> 'sudo install -o root -g root -m 600 /home/<utente>/arfea.conf /etc/openvpn/arfea.conf && rm /home/<utente>/arfea.conf'
+```
+
+La config nuova vale dal riavvio del servizio: `sudo systemctl restart openvpn@arfea`.
+Se si è collegati dalla VPN la connessione cade, e con una config sbagliata la centralina
+non torna più: si fa con qualcuno raggiungibile sul posto. `systemctl reload` con queste
+config non funziona, nemmeno prima di chiudere i permessi.
+
+Provato in Docker con un server VPN di prova, su Debian 9 (OpenVPN 2.4.0) e Ubuntu 22.04
+(2.5): ricollegamento dopo una caduta, riavvio del servizio e della macchina.
+
+**Valori degli item nei comandi** (Redmine #1242). Gli item di testo li scrive chiunque
+abbia l'account cloud dell'impianto, e con OpenHAB 2 anche chi è in LAN. Il blocco sul
+cloud e il filtro in LAN fermano l'amministrazione, non la scrittura degli item. Quindi in
+una regola il valore di un item non va mai in una shell (`/bin/sh -c`) o in un `sed` così
+com'è. Si legge **una volta sola** in una variabile, si controlla, e si usa la variabile:
+
+```
+// Rule DSL (OpenHAB 2)
+val String codice = admin_code.state.toString
+if (codice.matches("[0-9A-Za-z]{1,32}")) {
+    if (codice != "NULL" && codice != "UNDEF") executeCommandLine("... '" + codice + "' ...", 5000)
+} else {
+    logWarn("arfea", "admin_code: valore scartato, sono ammessi solo lettere e numeri")
+}
+```
+
+In Jython: `re.match(r'[0-9A-Za-z]{1,32}\Z', str(event.itemState))`. Con `\Z` e non `$`,
+che lascia passare un a capo in fondo. In `system_operations.sh` il livello di log passa
+da `valid_level` (solo lettere). Scritto il file, OpenHAB lo ricarica da solo: con le DSL
+su una Raspberry può volerci più di un minuto, e le regole «System started» di quel file
+ripartono. La prova: si scrive nell'item un valore non valido, per esempio `prova-1242!`,
+e nel log deve uscire «valore scartato».
+
+**Niente segreti negli item** (Redmine #1243). Il valore di un item lo legge chiunque abbia
+l'account cloud dell'impianto, e con OpenHAB 2 anche chi è in LAN, senza password. Una
+password, una chiave o un account non vanno mai in un item, e nemmeno nel testo di una
+regola. Chi serve davvero li legge da un file con permessi 0600. Il vecchio pannello
+teneva negli item la chiave del cloud (`secret`), la password del wifi (`wifi_wpapsk`,
+`wifi_password`) e l'account degli SMS (`SMS_username`, `SMS_password`): sono stati tolti
+da tutte le centraline raggiungibili. Per toglierli da un'altra, in quest'ordine:
+
+1. copia dei file che si toccano in una cartella 0700 di root;
+2. via le righe che scrivono l'item dalle regole (`settings.rules`, `02settings.py`) e le
+   righe che lo mostrano dalle sitemap;
+3. si svuota l'item, se no il valore resta nella persistenza mapdb e si legge anche senza
+   l'item: `curl -X PUT -H 'Content-Type: text/plain' -d '' http://127.0.0.1:8080/rest/items/SMS_password/state`;
+4. via l'item da `settings.items` (o da `settings.py`, poi
+   `curl -X DELETE http://127.0.0.1:8080/rest/items/SMS_password`). Il file si scrive
+   accanto e si mette al suo posto con un `mv`: OpenHAB non deve leggerlo a metà;
+5. controllo che la persistenza non risponda più col valore:
+   `curl 'http://127.0.0.1:8080/rest/persistence/items/SMS_password?serviceId=mapdb'`.
+   Se risponde anche se l'item non c'è, si ricrea l'item nel gruppo `gPersistence`, si
+   svuota e si toglie;
+6. nei vecchi `events.log` il valore può esserci ancora: si copre.
+
+Provato su OpenHAB 2.3, 2.4, 2.5.1 e 2.5.12: cambiando `settings.items` gli altri item
+tengono il loro valore e nessuna regola parte da sola.
 
 ### 9.4 Interfacce dei servizi solo dalla VPN
 
@@ -3013,6 +3199,7 @@ all'hardware:
 | [script/build-update-tarball.sh](script/build-update-tarball.sh) | Genera `arfea-controller.tar.xz` (con `MANIFEST.sha256`) e la sua firma `.minisig` |
 | [script/ota-firma.sh](script/ota-firma.sh) | Funzioni di firma e verifica minisign, incluse dagli script di build e da `publish-ota.sh` |
 | [script/ripara-controller.sh](script/ripara-controller.sh) | Diagnosi e ripristino del controller su una centralina, dal PC |
+| [script/chiavetta-zwave.py](script/chiavetta-zwave.py) | Controllo della chiavetta Z-Wave e heal notturno, sugli impianti col binding di OpenHAB, dal PC (§6.12) |
 | [script/arfea-controller-guard.sh](script/arfea-controller-guard.sh) | Guardiano del controller sull'host (rebuild del self-update, controllo ogni 5 minuti) |
 | [ota/releases.json](ota/releases.json) | Template manifest versioni certificate |
 | [migrations/README.md](migrations/README.md) | Contratto script di migrazione |

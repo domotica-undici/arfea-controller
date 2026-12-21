@@ -9,6 +9,7 @@
 #   sicurezza-host.sh cestini rilievo|cancella  # cartelle .deleted nei dati (Redmine #797)
 #   sicurezza-host.sh password-openhab rilievo|applica  # password banali di OpenHAB (#799)
 #   sicurezza-host.sh servizi-vecchi rilievo|togli [forza]  # Samba e ser2net (#807)
+#   sicurezza-host.sh chiavi-vpn rilievo|applica  # chiavi della VPN leggibili da tutti (#1239)
 #
 # La copia sull'host sicurezza-centraline.sh (dal PC, per la flotta); la lanciano
 # anche install.sh e preparaArfea-raspberry.sh nelle installazioni
@@ -407,6 +408,29 @@ rilievo() {
     fi
   fi
 
+  # Regole che passano il valore di un item a una shell (Redmine #1242)
+  local cf rs
+  for cf in /etc/openhab2 /etc/openhab "$DATA/openhab/conf"; do
+    rs=$(regole_shell "$cf" | sort -u | head -10 | tr '\n' ' ')
+    if [[ -n $rs ]]; then
+      log "PROBLEMA: regole che mettono il valore di un item in un comando di sistema senza controllarlo ($cf): ${rs% } (MANUALE 9.3)"
+      prob+=("regole con valori di item in una shell")
+    fi
+  done
+
+  # Item con dentro la chiave del cloud o una password, regole con una password (Redmine #1243)
+  local seg
+  seg=$(item_segreti | sort -u | tr '\n' ' ')
+  if [[ -n $seg ]]; then
+    log "PROBLEMA: item di OpenHAB con dentro un segreto, li legge chi ha l'account cloud dell'impianto: ${seg% } (MANUALE 9.3)"
+    prob+=("segreti negli item: ${seg% }")
+  fi
+  seg=$(regole_sshpass | sort -u | tr '\n' ' ')
+  if [[ -n $seg ]]; then
+    log "PROBLEMA: regole di OpenHAB con una password di accesso in chiaro (sshpass): ${seg% } (MANUALE 9.3)"
+    prob+=("password in chiaro in una regola")
+  fi
+
   # Samba
   local yml=$DATA/arfea-controller/config/arfea.yml samba_on=no guest=no
   if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samba; then
@@ -475,6 +499,13 @@ rilievo() {
       log "PROBLEMA: servizi VPN senza config, ripartono di continuo: ${rotti[*]} (systemctl disable --now <nome>)"
       prob+=("servizi openvpn senza config")
     fi
+  fi
+
+  # Chiavi della VPN leggibili da chi non e' root (Redmine #1239)
+  local kv; kv=$(chiavi_vpn_py breve 2>/dev/null)
+  if [[ -n $kv ]]; then
+    log "PROBLEMA: chiavi della VPN leggibili da altri utenti: $kv. Si chiudono dal PC con: ./script/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply"
+    prob+=("chiavi della VPN leggibili da tutti")
   fi
 
   # Inode di / (Redmine #845): su un impianto li aveva finiti la posta di cron mai
@@ -565,6 +596,101 @@ rilievo() {
 }
 
 # --------------------------------------------------------------------------- password di OpenHAB
+# Regole di OpenHAB che mettono il valore di un item in un comando di shell senza
+# controllarlo (Redmine #1242): gli item si scrivono dal cloud e, con OpenHAB 2,
+# dalla LAN senza password. Sola lettura: stampa file e righe, mai il contenuto.
+# Le righe con `@@` contano solo per OpenHAB 2: da OpenHAB 3 quel comando non parte.
+regole_shell() { # <cartella conf>
+  [[ -d $1 ]] || return 0
+  python3 -I - "$1" <<'PY' 2>/dev/null
+import os, re, sys
+conf = sys.argv[1]
+oh2 = os.path.basename(conf) == 'openhab2'
+VALORE = re.compile(r'\.state\b|\bitemState\b|\breceivedCommand\b|\bnewState\b|\bitems\[')
+SHELL = re.compile(r'sh@@-c@@' if oh2 else r"""["'](/usr/bin/|/bin/)?(ba|da)?sh["'], *["']-c["']""")
+CONTROLLO = re.compile(r'\.matches\(|\bre\.match\(|\.test\(')
+LIVELLO = re.compile(r'executeCommandLine.*change_(habapp_|zwave_)?log_level')
+script = ''
+try:
+    with open(os.path.join(conf, 'scripts/system_operations.sh'), encoding='utf-8', errors='replace') as f:
+        script = f.read()
+except OSError:
+    pass
+for base in ('rules', 'automation'):
+    for d, dd, ff in os.walk(os.path.join(conf, base)):
+        dd[:] = [x for x in dd if x not in ('node_modules', '.deleted', 'jython', 'lib')]
+        for n in sorted(ff):
+            if not n.endswith(('.rules', '.py', '.js')):
+                continue
+            p = os.path.join(d, n)
+            try:
+                with open(p, encoding='utf-8', errors='replace') as f:
+                    righe = f.read().splitlines()
+            except OSError:
+                continue
+            for i, r in enumerate(righe):
+                if r.strip().startswith(('//', '#', '*')) or not VALORE.search(r):
+                    continue
+                if CONTROLLO.search('\n'.join(righe[max(0, i - 4):i + 1])):
+                    continue
+                if SHELL.search(r) or (LIVELLO.search(r) and 'valid_level' not in script):
+                    print('%s:%d' % (os.path.relpath(p, conf), i + 1))
+PY
+}
+
+# Item di OpenHAB che contengono la chiave del cloud o una password (Redmine #1243).
+# Il valore di un item lo legge chiunque abbia l'account cloud dell'impianto e, con
+# OpenHAB 2, anche chi e' in LAN. Si confrontano gli stati con i segreti che stanno
+# sull'host (chiave del cloud, password del wifi) e si guardano i nomi che il vecchio
+# pannello usava per questo. Sola lettura: stampa i nomi degli item, mai i valori.
+item_segreti() {
+  python3 -I - "$DATA" <<'PY' 2>/dev/null
+import glob, json, re, sys, urllib.request
+segreti = set()
+for f in ('/var/lib/openhab2/openhabcloud/secret', '/var/lib/openhab/openhabcloud/secret',
+          sys.argv[1] + '/openhab/userdata/openhabcloud/secret'):
+    try:
+        with open(f, errors='replace') as h:
+            segreti.add(h.read().strip())
+    except OSError:
+        pass
+for f in (glob.glob('/etc/NetworkManager/system-connections/*') + glob.glob('/etc/hostapd/*.conf')
+          + glob.glob('/etc/netplan/*.yaml') + glob.glob('/etc/wpa_supplicant/*.conf') + ['/etc/create_ap.conf']):
+    try:
+        with open(f, errors='replace') as h:
+            for v in re.findall(r'(?im)^\s*(?:psk|wpa_passphrase|passphrase|password)\s*[=:]\s*(.+)$', h.read()):
+                segreti.add(v.strip().strip('"\''))
+    except OSError:
+        pass
+segreti = [x for x in segreti if len(x) >= 8]
+NOMI = re.compile(r'(?i)^(secret|wifi_password|wifi_wpapsk|sms_password)$')
+with urllib.request.urlopen('http://127.0.0.1:8080/rest/items', timeout=25) as r:
+    items = json.loads(r.read().decode('utf-8', 'replace'))
+for i in items:
+    v = str(i.get('state') or '')
+    if v in ('NULL', 'UNDEF') or not v.strip('- '):
+        continue
+    if NOMI.match(i['name']) or any(x in v for x in segreti):
+        print(i['name'])
+PY
+}
+
+# Regole di OpenHAB che entrano da qualche parte con `sshpass`: la password sta li' in
+# chiaro. Stampa solo i file (comprese le copie automatiche di jsondb).
+regole_sshpass() {
+  local d
+  for d in /etc/openhab2 /etc/openhab "$DATA/openhab/conf"; do
+    [[ -d $d ]] || continue
+    grep -rlE 'sshpass +(-p|@@)|sshpass["'\'']' "$d/rules" "$d/automation" --include='*.rules' --include='*.js' --include='*.py' \
+      --exclude-dir=node_modules 2>/dev/null
+  done
+  for d in /var/lib/openhab2 /var/lib/openhab "$DATA/openhab/userdata"; do
+    [[ -d $d/jsondb ]] || continue
+    grep -lE 'sshpass' "$d"/jsondb/automation_rules*.json "$d"/jsondb/backup/*automation_rules*.json 2>/dev/null
+  done
+  return 0
+}
+
 # users.json di OpenHAB (docker o nativo 3.x e oltre; OpenHAB 2 non ha utenti).
 oh_users_json() {
   local f
@@ -988,11 +1114,326 @@ servizi_vecchi() {
   esito "tolti" "$nota"
 }
 
+# --------------------------------------------------------------------------- chiavi della VPN
+# Config del client OpenVPN leggibile da tutti (Redmine #1239). Dentro ci sono la
+# chiave privata della centralina e la chiave tls-crypt, una sola per tutta la VPN:
+# chi le legge entra nella VPN al posto della centralina. Copiata a mano, la config
+# resta 644 e spesso di arfea, pi o openhab; e chi la puo' scrivere fa eseguire
+# comandi da root al riavvio della VPN (up, script-security).
+# rilievo: file con chiavi in /etc/openvpn e loro permessi, copie della config
+# altrove (di solito in conf/scripts di OpenHAB, dove la lascia il rinnovo del
+# certificato). applica: SOLO i file di /etc/openvpn, a root:root 600. Le copie non
+# si toccano: si elencano, dicendo se la chiave e' quella in uso.
+# La VPN non si ferma e non si riavvia: openvpn legge la config da root quando parte,
+# e la ripartenza da solo (SIGUSR1, ping-restart) non la rilegge. Non si tocca niente
+# dove dopo non la potrebbe piu' leggere: servizio con User=, oppure chiavi in un file
+# a parte con "user" e senza "persist-key". breve: una riga per il rilievo generale.
+chiavi_vpn_py() {
+  nice -n 19 python3 - "$1" "$DATA" <<'PY'
+import grp, hashlib, os, pwd, re, stat, subprocess, sys, time
+
+MODO, DATA = sys.argv[1], sys.argv[2]
+VPN = "/etc/openvpn"
+# Dove si cercano le copie. Fuori le cartelle grandi o rifatte di continuo.
+RADICI = [DATA, "/etc/openhab", "/etc/openhab2", "/var/lib/openhab", "/var/lib/openhab2", "/srv",
+          "/home", "/root", "/opt", "/tmp", "/var/tmp", "/var/backups", "/var/lib/arfea", "/boot", "/media/boot"]
+SALTA = {"cache", ".cache", "tmp", "addons", "persistence", "logs", "node_modules", ".git", "__pycache__"}
+SALTA_EST = (".rrd", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".css", ".map",
+             ".jar", ".kar", ".class", ".so", ".gz", ".xz", ".bz2", ".zip", ".tar", ".age", ".mp3", ".mp4", ".wav")
+MAX_BYTE, MAX_SECONDI = 3 * 1024 * 1024, 240
+PRIVATA = re.compile(rb"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(.*?)-----END", re.S)
+STATICA = re.compile(rb"-----BEGIN OpenVPN [^-]*-----(.*?)-----END", re.S)
+
+
+def log(t):
+    print("   " + t)
+
+
+def fine(stato, nota):
+    print("ESITO|%s|%s" % (stato, nota))
+    sys.exit(0)
+
+
+def leggi(percorso):
+    """Contenuto di un file normale, senza seguire un link; None se non si puo'."""
+    try:
+        fd = os.open(percorso, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTE:
+            return None
+        try:
+            return f.read()
+        except OSError:
+            return None
+
+
+def impronte(dati):
+    """(chiavi private, chiavi tls-crypt/tls-auth) come impronte: le chiavi non si stampano mai.
+    In una regola salvata nel jsondb gli a capo sono scritti \\n, o \\\\n in uno script."""
+    dati = re.sub(rb"\\+n", b"\n", re.sub(rb"\\+r", b"", dati))
+    return tuple({hashlib.sha256(b"".join(m.split())).hexdigest() for m in r.findall(dati)} for r in (PRIVATA, STATICA))
+
+
+def nomi(st):
+    try:
+        u = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        u = str(st.st_uid)
+    try:
+        g = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        g = str(st.st_gid)
+    return "%o %s:%s" % (stat.S_IMODE(st.st_mode), u, g)
+
+
+def aperto(st):
+    return st.st_uid != 0 or bool(stat.S_IMODE(st.st_mode) & 0o077)
+
+
+def opzioni(conf):
+    """Righe di una config OpenVPN come liste di parole, senza commenti e senza blocchi <...>."""
+    righe, blocco = [], None
+    for r in (leggi(conf) or b"").decode("utf-8", "replace").splitlines():
+        r = r.strip()
+        if blocco:
+            if r == "</%s>" % blocco:
+                blocco = None
+            continue
+        m = re.match(r"<([a-z0-9-]+)>$", r)
+        if m:
+            blocco = m.group(1)
+        elif r and r[0] not in "#;":
+            righe.append([p.strip("\"'") for p in r.split()])
+    return righe
+
+
+def file_di_chiave(conf):
+    """File a parte con chiavi nominati da una config."""
+    righe = opzioni(conf)
+    base = os.path.dirname(conf)
+    for o in righe:
+        if o[0] == "cd" and len(o) > 1:
+            base = os.path.join(base, o[1])
+    return {os.path.normpath(os.path.join(base, o[1])) for o in righe
+            if len(o) > 1 and o[1] != "[inline]"
+            and o[0] in ("key", "secret", "pkcs12", "tls-auth", "tls-crypt", "tls-crypt-v2")}
+
+
+def config_in_uso():
+    """Config degli openvpn accesi sull'host (non quelli dentro un container)."""
+    trovate, radice = set(), os.stat("/")
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        p = "/proc/" + pid
+        try:
+            with open(p + "/comm") as f:
+                if f.read().strip() != "openvpn":
+                    continue
+            r = os.stat(p + "/root/")
+            if (r.st_dev, r.st_ino) != (radice.st_dev, radice.st_ino):
+                continue
+            with open(p + "/cmdline", "rb") as f:
+                a = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
+            base = os.readlink(p + "/cwd")
+        except OSError:
+            continue
+        if "--cd" in a[:-1]:
+            base = os.path.join(base, a[a.index("--cd") + 1])
+        if "--config" in a[:-1]:
+            trovate.add(os.path.normpath(os.path.join(base, a[a.index("--config") + 1])))
+        elif len(a) == 2 and not a[1].startswith("--"):
+            trovate.add(os.path.normpath(os.path.join(base, a[1])))
+    return trovate
+
+
+if not os.path.isdir(VPN):
+    fine("niente", "manca " + VPN)
+
+# --- file con chiavi in /etc/openvpn
+file_vpn, da_vedere, config = [], [], set()
+for cartella, sotto, files in os.walk(VPN):
+    st = os.lstat(cartella)
+    if st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
+        da_vedere.append("%s (%s): nella cartella scrive anche chi non e' root" % (cartella, nomi(st)))
+    for n in sorted(files):
+        p = os.path.join(cartella, n)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            vero = os.path.realpath(p)
+            if not vero.startswith(VPN + "/") and any(impronte(leggi(vero) or b"")):
+                da_vedere.append("%s e' un link a %s: i permessi vanno guardati li'" % (p, vero))
+            continue
+        if n.endswith((".conf", ".ovpn")):
+            config.add(p)
+        chiavi = impronte(leggi(p) or b"")
+        if any(chiavi) or n.lower().endswith((".p12", ".pfx")):
+            file_vpn.append((p, st, chiavi))
+
+if MODO == "breve":
+    brutti = ["%s (%s)" % (p, nomi(st)) for p, st, _ in file_vpn if aperto(st)]
+    if brutti:
+        print(", ".join(brutti))
+    sys.exit(0)
+
+accese = config_in_uso()
+in_uso = accese or config
+USO = "IN USO" if accese else "di una config di " + VPN     # a VPN spenta non si sa quale sia
+private_uso, statiche_uso = set(), set()
+for c in in_uso:
+    for f in {c} | file_di_chiave(c):
+        a, b = impronte(leggi(f) or b"")
+        private_uso |= a
+        statiche_uso |= b
+log("VPN accesa con: %s" % ", ".join(sorted(accese)) if accese else "nessun openvpn acceso su questo host")
+
+
+def che_chiave(chiavi):
+    testo = []
+    if chiavi[0]:
+        testo.append("chiave privata " + USO if chiavi[0] & private_uso else "chiave privata vecchia o di altri")
+    if chiavi[1]:
+        testo.append("tls-crypt " + USO if chiavi[1] & statiche_uso else "tls-crypt vecchia o di altri")
+    return ", ".join(testo) or "archivio di chiavi"
+
+
+# --- dove con 600 la VPN non rileggerebbe piu' le chiavi
+intoccabili = {}
+for c in accese | config:
+    o = opzioni(c)
+    utente = [x[1] for x in o if x[0] == "user" and len(x) > 1]
+    if utente and utente[-1] != "root" and not any(x[0] == "persist-key" for x in o):
+        for f in file_di_chiave(c):
+            intoccabili[f] = "%s passa all'utente %s senza persist-key e lo rilegge" % (c, utente[-1])
+try:
+    unita = subprocess.check_output(["systemctl", "show", "openvpn*", "-p", "Id", "-p", "User"],
+                                    stderr=subprocess.DEVNULL, timeout=30).decode("utf-8", "replace")
+except (OSError, subprocess.SubprocessError):
+    unita = ""
+for blocco in unita.split("\n\n"):
+    v = dict(r.split("=", 1) for r in blocco.splitlines() if "=" in r)
+    if v.get("User") not in (None, "", "root", "0"):
+        for p, _, _ in file_vpn:
+            intoccabili.setdefault(p, "%s gira come %s dall'inizio" % (v.get("Id"), v["User"]))
+
+aperti, saltati = [], 0
+for p, st, chiavi in file_vpn:
+    if not aperto(st):
+        log("a posto: %s (%s), %s" % (p, nomi(st), che_chiave(chiavi)))
+    elif p in intoccabili:
+        saltati += 1
+        da_vedere.append("%s (%s): non lo tocco, %s" % (p, nomi(st), intoccabili[p]))
+    else:
+        aperti.append((p, st))
+        log("DA CHIUDERE: %s (%s), %s" % (p, nomi(st), che_chiave(chiavi)))
+
+# --- copie della config fuori da /etc/openvpn
+copie, visti, inizio, interrotta = [], {(st.st_dev, st.st_ino) for _, st, _ in file_vpn}, time.time(), False
+cartelle_viste = set()
+for radice in RADICI:
+    if interrotta or os.path.islink(radice) or not os.path.isdir(radice):
+        continue
+    disco = os.lstat(radice).st_dev
+    for cartella, sotto, files in os.walk(radice):
+        if time.time() - inizio > MAX_SECONDI:
+            interrotta = True
+            break
+        try:
+            st = os.lstat(cartella)
+        except OSError:
+            sotto[:] = []
+            continue
+        if st.st_dev != disco or (st.st_dev, st.st_ino) in cartelle_viste:
+            sotto[:] = []       # un altro disco, o la stessa cartella da due strade (bind mount)
+            continue
+        cartelle_viste.add((st.st_dev, st.st_ino))
+        sotto[:] = [d for d in sotto if d not in SALTA]
+        for n in files:
+            if n.lower().endswith(SALTA_EST):
+                continue
+            p = os.path.join(cartella, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or not 200 < st.st_size <= MAX_BYTE or (st.st_dev, st.st_ino) in visti:
+                continue
+            dati = leggi(p)
+            if not dati or (b"PRIVATE KEY-----" not in dati and b"BEGIN OpenVPN " not in dati):
+                continue
+            chiavi = impronte(dati)
+            if chiavi[1] or (chiavi[0] and (b"<key>" in dati or chiavi[0] & private_uso)):
+                visti.add((st.st_dev, st.st_ino))
+                copie.append((p, st, chiavi))
+for p, st, chiavi in copie:
+    log("copia fuori posto: %s (%s), %s" % (p, nomi(st), che_chiave(chiavi)))
+if interrotta:
+    log("ricerca delle copie fermata dopo %d secondi: l'elenco puo' non essere completo" % MAX_SECONDI)
+for t in da_vedere:
+    log("da vedere: " + t)
+
+con_uso = sum(1 for _, _, c in copie if c[0] & private_uso or c[1] & statiche_uso)
+coda = "; copie della config altrove: %d (%d con chiavi %s)" % (len(copie), con_uso, USO.lower() if accese else USO) if copie else ""
+if saltati:
+    coda += "; %d file leggibili da altri NON toccati" % saltati
+if len(da_vedere) > saltati:
+    coda += "; %d da vedere" % (len(da_vedere) - saltati)
+if interrotta:
+    coda += "; ricerca delle copie non completa"
+
+if not file_vpn and not copie and not da_vedere:
+    fine("niente", "nessuna chiave della VPN" + coda)
+if not aperti:
+    fine("da vedere" if copie or da_vedere else "a posto", "permessi giusti in %s: %d file%s" % (VPN, len(file_vpn) - saltati, coda))
+if MODO != "applica":
+    fine("da chiudere", "%d file con chiavi leggibili da altri in %s%s" % (len(aperti), VPN, coda))
+
+# --- applica: solo i file di /etc/openvpn, sul file aperto (mai seguendo un link)
+fatti, errori = 0, []
+for p, prima in aperti:
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (prima.st_dev, prima.st_ino):
+                raise OSError("cambiato mentre lo guardavo")
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            dopo = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if aperto(dopo):
+            raise OSError("i permessi non cambiano (%s)" % nomi(dopo))
+    except OSError as e:
+        errori.append("%s: %s" % (p, e))
+        log("ERRORE: %s: %s" % (p, e))
+        continue
+    fatti += 1
+    testo = "%s: era %s, ora %s" % (p, nomi(prima), nomi(dopo))
+    log("chiuso " + testo)
+    try:
+        subprocess.call(["logger", "-t", "arfea-sicurezza", "chiuso %s (Redmine #1239)" % testo])
+    except OSError:
+        pass
+if accese - config_in_uso():
+    errori.append("un openvpn che era acceso non lo e' piu': " + ", ".join(sorted(accese - config_in_uso())))
+if errori:
+    fine("errore", "%d chiusi; %s%s" % (fatti, "; ".join(errori), coda))
+fine("chiusi", "%d file in %s ora solo di root%s" % (fatti, VPN, coda))
+PY
+}
+chiavi_vpn() {
+  case $MODE in rilievo|applica) ;; *) esito "errore" "chiavi-vpn vuole rilievo o applica" ;; esac
+  chiavi_vpn_py "$MODE"
+}
+
 case "$CMD" in
   aggiornamenti) aggiornamenti ;;
   rilievo) rilievo ;;
   cestini) cestini ;;
   password-openhab) password_openhab ;;
   servizi-vecchi) servizi_vecchi "$@" ;;
-  *) echo "uso: $0 aggiornamenti rilievo|applica|rollback-rilievo|rollback | rilievo | cestini rilievo|cancella | password-openhab rilievo|applica | servizi-vecchi rilievo|togli [forza]"; esito "errore" "comando sconosciuto" ;;
+  chiavi-vpn) chiavi_vpn ;;
+  *) echo "uso: $0 aggiornamenti rilievo|applica|rollback-rilievo|rollback | rilievo | cestini rilievo|cancella | password-openhab rilievo|applica | servizi-vecchi rilievo|togli [forza] | chiavi-vpn rilievo|applica"; esito "errore" "comando sconosciuto" ;;
 esac

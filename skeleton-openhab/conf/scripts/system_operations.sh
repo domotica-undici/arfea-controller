@@ -15,7 +15,16 @@ ohVersion()
   echo $RES
 }
 
+# Il livello arriva da un item e finisce in un comando sed: solo lettere (Redmine #1242)
+valid_level()
+{
+  [[ "$1" =~ ^[A-Za-z]{1,10}$ ]] && return 0
+  echo "Livello di log non valido"
+  return 1
+}
+
 change_log_level(){
+  valid_level "$1" || return 1
   LOG_FILE=/openhab/userdata/etc/log4j2.xml
   sed -i 's/level="[[:alpha:]]*" name="org.openhab"/level="'$1'" name="org.openhab"/g' $LOG_FILE
   sed -i 's/level="[[:alpha:]]*" name="openhab.event.ItemStateEvent"/level="'$1'" name="openhab.event.ItemStateEvent"/g' $LOG_FILE
@@ -25,6 +34,7 @@ change_log_level(){
 }
 
 change_habapp_log_level(){
+  valid_level "$1" || return 1
   LOG_FILE=/openhab/conf/habapp/logging.yml
   sed -i "s/level: [[:alpha:]]*/level: $1/g" $LOG_FILE
 }
@@ -42,9 +52,9 @@ PAR2=$2
 if [ "$FUNCTION" = "ohVersion" ]; then
   ohVersion
 elif [ "$FUNCTION" = "change_log_level" ]; then
-  change_log_level $PAR2
+  change_log_level "$PAR2"
 elif [ "$FUNCTION" = "change_habapp_log_level" ]; then
-  change_habapp_log_level $PAR2
+  change_habapp_log_level "$PAR2"
 elif [ "$FUNCTION" = "check_file_existance" ]; then
   check_file_existance $PAR2
 else
