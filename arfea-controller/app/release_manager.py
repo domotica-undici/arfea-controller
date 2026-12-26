@@ -255,6 +255,38 @@ class ReleaseManager:
         idle = {svc: img for svc, img in pending.items() if not effective.get(svc)}
         return active, idle
 
+    def _requires(self, manifest: dict, path: list[str], latest: str) -> dict[str, list[str]]:
+        """Servizi legati dichiarati dalle release del percorso e da latest:
+        ``"requires": {"openhab": ["habapp"]}`` = chi aggiorna openhab aggiorna
+        anche habapp. HABApp fino alla 26.12.0 non si collega a OpenHAB 5.3 se un
+        thing e' in AUTHORIZATION_PENDING, e la termoregolazione si ferma: le due
+        immagini non si possono separare (Redmine #1328)."""
+        out: dict[str, list[str]] = {}
+        for v in [*path, latest]:
+            req = (self._release_by_version(manifest, v) or {}).get("requires")
+            if not isinstance(req, dict):
+                continue
+            for svc, others in req.items():
+                if isinstance(others, list):
+                    out[svc] = list(dict.fromkeys(
+                        [*out.get(svc, []), *(o for o in others if isinstance(o, str))]))
+        return out
+
+    @staticmethod
+    def _add_required(chosen: dict[str, str], all_pending: dict[str, str],
+                      requires: dict[str, list[str]]) -> list[str]:
+        """Aggiunge a ``chosen`` i servizi legati a quelli scelti, se accesi e da
+        aggiornare. Ritorna quelli aggiunti."""
+        added: list[str] = []
+        todo = list(chosen)
+        while todo:
+            for other in requires.get(todo.pop(), []):
+                if other in all_pending and other not in chosen:
+                    chosen[other] = all_pending[other]
+                    added.append(other)
+                    todo.append(other)
+        return added
+
     def _foreign_images(self, images: dict[str, str]) -> list[str]:
         """Immagini che il registro non ha per l'architettura di questa
         centralina (OpenHAB 5 su un sistema a 32 bit, Redmine #403). Una
@@ -466,6 +498,7 @@ class ReleaseManager:
             path=path,
             services=services_diff,
             migrations=migrations,
+            requires=self._requires(manifest, path, latest),
             notes="\n".join(notes_parts),
         )
 
@@ -576,7 +609,8 @@ class ReleaseManager:
         """Applica l'aggiornamento verso ``latest``. Se ``selected`` è dato, aggiorna
         solo quei servizi (conferma software-per-software); ``excluded`` toglie
         quelli che l'utente ha spento e aggiorna tutto il resto (il widget, che
-        non ha un interruttore per ogni componente, Redmine #248). I servizi
+        non ha un interruttore per ogni componente, Redmine #248). Un servizio
+        legato a uno scelto (``requires``) si aggiorna comunque (#1328). I servizi
         spenti ricevono sempre e solo il tag. Bloccante: usare come background
         task."""
         if self.status.state not in (
@@ -618,6 +652,13 @@ class ReleaseManager:
         if excluded:
             pending = {svc: img for svc, img in pending.items() if svc not in excluded}
             apply_code = apply_code and HABAPP_CODE not in excluded
+        linked = self._add_required(pending, all_pending, self._requires(manifest, path, latest))
+        linked_note = ""
+        if linked:
+            linked_note = (f" (aggiornato anche {', '.join(linked)}: in questa release "
+                           f"va insieme agli altri software scelti)")
+            logger.warning("Servizi aggiunti all'aggiornamento perche' legati a quelli scelti: %s",
+                           ", ".join(linked))
 
         self.status = ReleaseUpdateStatus(
             state=ReleaseUpdateState.STARTING,
@@ -674,7 +715,7 @@ class ReleaseManager:
         self.status.state = ReleaseUpdateState.BACKUP
         self.status.message = "Backup pre-aggiornamento in corso..."
         backup_status = self.backup.run_backup()
-        backup_note = ""
+        backup_note = linked_note
         if backup_status.state.value == "failed":
             if backup_status.no_space:
                 # Niente spazio nemmeno togliendo i backup vecchi: decide l'utente
@@ -685,12 +726,12 @@ class ReleaseManager:
                         "spazio sulla centralina e riprova."
                     )
                     return self.status
-                backup_note = " (senza backup: scelto per mancanza di spazio)"
+                backup_note += " (senza backup: scelto per mancanza di spazio)"
                 logger.warning("Aggiornamento senza backup, su scelta dell'utente")
             elif backup_status.archive:
                 # Archivio locale integro, fallito solo il caricamento su WebDAV: il
                 # punto di ripristino c'e', l'aggiornamento non si ferma (#204).
-                backup_note = " (backup salvato sulla centralina, non caricato su WebDAV)"
+                backup_note += " (backup salvato sulla centralina, non caricato su WebDAV)"
                 logger.warning("Backup solo locale: %s", backup_status.message)
             else:
                 self._fail(f"Backup pre-aggiornamento fallito: {backup_status.message}")
@@ -871,7 +912,7 @@ class ReleaseManager:
             done_msg = (
                 "Aggiornamento parziale completato. Alcuni software non sono stati "
                 "aggiornati: le migrazioni di versione verranno applicate al "
-                "completamento dell'upgrade."
+                f"completamento dell'upgrade.{backup_note}"
             )
 
         self.status.state = ReleaseUpdateState.COMPLETED

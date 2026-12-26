@@ -477,6 +477,10 @@ Più semplice ancora, dal PC: `./script/ripara-controller.sh --centralina <alias
    Un servizio **spento** non compare: riceve solo la nuova versione in `arfea.yml`,
    senza download né riavvio, e la scarica quando lo si accende. Se cambiano solo
    servizi spenti, l'aggiornamento non fa nemmeno il backup.
+   Alcuni software vanno **insieme** (dal controller 1.9.14, Redmine #1328): con
+   OpenHAB 5.3 si aggiorna sempre anche HABApp, se è acceso, anche spegnendo il suo
+   interruttore. Nella Web UI la casella resta accesa e ferma (*«Si aggiorna insieme a
+   openhab»*), e il messaggio finale lo ricorda.
 3. Premi **"Applica aggiornamento"**. Sequenza: backup → (migrazioni) → pull nuove
    immagini → riavvio dei servizi aggiornati, OpenHAB per primo → codice HABApp →
    riavvio di HABApp → verifica ripartenza → pulizia del disco (dal controller 1.9.13,
@@ -612,7 +616,14 @@ riprova tre volte, e «assente» vuol dire davvero 404 (Redmine #801).
 
 Il manifest `releases.json` (su `releases_url`): `releases` è la lista ordinata
 dalla più vecchia alla più recente; `latest` è la versione bersaglio; ogni release
-elenca i tag certificati e opzionalmente `controller_min` e `migrations`.
+elenca i tag certificati e opzionalmente `controller_min`, `migrations` e `requires`.
+
+`requires` dice quali servizi non si possono separare (dal controller 1.9.14, Redmine
+#1328): `"requires": {"openhab": ["habapp"]}` vuol dire che chi aggiorna OpenHAB
+aggiorna anche HABApp. Il controller guarda le release del percorso e quella finale, e
+aggiunge il servizio legato solo se è acceso e da aggiornare. Una release con
+`requires` deve avere `controller_min` almeno `1.9.14`: un controller più vecchio
+ignora il campo.
 
 ### 4.6 Adozione su centraline già in produzione
 - **`releases_url` mancante:** dal controller **1.3.0** viene iniettato da solo
@@ -1471,6 +1482,26 @@ UI di OpenHAB come sempre.
 - Il kar **non entra nel backup**: sono MB ri-scaricabili, non dati
   dell'impianto. Dopo un ripristino lo riporta a bordo il controller.
 
+**OpenHAB 5.3 (release 2026.12.07, Redmine #1327).** Cambiano le basi (Karaf 4.5, Jetty
+12, Jakarta EE 10), non quello che l'impianto usa. Cose da sapere:
+- gli **addon non ufficiali** (`.jar` o `.kar` messi in `openhab/addons`, Marketplace)
+  fatti per la 5.2 o prima non funzionano: ne serve uno per la 5.3. Quelli ufficiali li
+  porta il kar, che il controller scarica da solo;
+- **SmartThings** è stato riscritto e non passa più dal cloud: thing da cancellare e
+  rifare. **Mi IO** (Xiaomi) ha cambiato nome a molti canali: i link vanno rifatti;
+- **ipcamera**: gli eventi ONVIF si accettano solo dall'indirizzo della telecamera o da
+  quelli in `ipWhitelist`;
+- **Shelly RGBW2**: il canale `color#hsb` ora comanda anche acceso/spento e luminosità;
+- nelle condizioni di una **sitemap** fra item e valore ci vuole uno spazio o `==`:
+  `[item-5]` non si legge più;
+- il primo avvio scrive nel log due avvisi, su `rsa_json_web_key.json` e `keystore`
+  («was accessible to other users»): OpenHAB toglie da solo i permessi di troppo sui
+  suoi file segreti. Compaiono una volta e non c'è niente da fare;
+- chi non ha un token da amministratore riceve da `/rest/events` solo gli eventi degli
+  item. HABApp ha il token; ai nodi di Node-RED bastano quelli.
+- OpenHAB usa circa 45 MB di memoria in più della 5.2 (500 MB prima, 550 dopo, stessa
+  configurazione): su una Raspberry con 1 GB si guarda che non finisca in swap.
+
 **Sitemap con immagini o video presi da un item (da OpenHAB 5.2.2).** Un
 `Image` o un `Video` di una sitemap passa dal proxy di OpenHAB (`/proxy`). Un `url=`
 scritto nella sitemap funziona come prima. Se invece l'indirizzo arriva dallo stato
@@ -1631,7 +1662,8 @@ controller lo installa all'avvio anche dove l'immagine è ancora la vecchia, pri
 qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HABApp
 25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3; il 26.10.3 anche sulla 26.11.0
 (release 2026.12.05, Redmine #1149), il 26.10.4 sulla 26.11.0 e sulla 26.12.0 (release
-2026.12.06, Redmine #1160). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+2026.12.06, Redmine #1160), e anche sulla 26.12.1 con OpenHAB 5.3.0 (release
+2026.12.07, Redmine #1327). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple
@@ -1659,6 +1691,15 @@ creato mentre HABApp gira entra nel suo registro solo al riavvio dopo; le regole
 leggono i gruppi via REST e non ne risentono. Dal codice 26.10.3 i gruppi SUM e MAX
 delle regole ARFEA (`gIrrigation_valves_management`, `<termostato>_analogvalves`) si
 riscrivono solo se sono cambiati: niente più errore a ogni avvio (Redmine #518, #829).
+
+**OpenHAB 5.3 vuole HABApp 26.12.1 o più nuovo** (Redmine #1328). OpenHAB 5.3 ha uno
+stato nuovo dei thing, `AUTHORIZATION_PENDING`: lo usano per esempio l'account Alexa o
+Home Connect quando il collegamento va rifatto. HABApp fino alla 26.12.0 non lo conosce:
+basta un thing in quello stato e rifiuta tutto l'elenco dei thing (`Error 1 validation
+error for tuple[ThingResp, ...]` in `HABApp.log`), non si collega più a OpenHAB e la
+termoregolazione si ferma. La release 2026.12.07 li aggiorna insieme (`requires`,
+[§4.5](#45-certificare-e-pubblicare-una-nuova-release-interno)); a mano non si porta mai
+a 5.3 solo OpenHAB.
 
 **Errori al primo avvio di un termostato.** Con item nuovi (impianto nuovo, termostato
 aggiunto) le regole scrivono i valori di default, e fino al codice 26.10.3 l'evento di

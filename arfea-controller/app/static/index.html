@@ -2193,7 +2193,7 @@ function checkReleases() {
           '<br><span class="hint">Si aggiorna solo la versione: la scarica quando lo accendi.</span></span></div>';
         return;
       }
-      html += '<label class="chk-row"><input type="checkbox" class="relchk" value="' + esc(s.name) + '" checked>' +
+      html += '<label class="chk-row"><input type="checkbox" class="relchk" value="' + esc(s.name) + '" checked onchange="linkReleases()">' +
         '<span><b>' + esc(label) + '</b><br>' + versions + '</span></label>';
     });
     // Release con sole migrazioni, o segno di release indietro (Redmine #773)
@@ -2208,6 +2208,7 @@ function checkReleases() {
     if (res.notes) html += '<p class="hint">' + esc(res.notes) + '</p>';
     document.getElementById('relDiff').innerHTML = html;
     window.lastReleaseCheck = res;
+    linkReleases();
     document.getElementById('btnRelApply').style.display = 'block';
   }).catch(function() {
     var st = document.getElementById('relStatus');
@@ -2215,6 +2216,32 @@ function checkReleases() {
     st.textContent = 'Controllo aggiornamenti fallito';
   }).finally(function() {
     btn.disabled = false; btn.textContent = 'Controlla aggiornamenti';
+  });
+}
+
+// Servizi legati (campo requires della release): con OpenHAB si aggiorna anche
+// HABApp. Il controller lo fa comunque; qui la casella resta accesa e ferma,
+// cosi' si vede prima (Redmine #1328).
+function linkReleases() {
+  var requires = (window.lastReleaseCheck && window.lastReleaseCheck.requires) || {};
+  var box = {}, why = {};
+  document.querySelectorAll('.relchk').forEach(function(c) { box[c.value] = c; });
+  var follow = function(name) {
+    (requires[name] || []).forEach(function(o) {
+      if (box[o] && !why[o]) { why[o] = name; follow(o); }
+    });
+  };
+  Object.keys(box).forEach(function(n) { if (box[n].checked && !box[n].disabled) follow(n); });
+  Object.keys(box).forEach(function(n) {
+    var c = box[n], row = c.parentNode, old = row.querySelector('.rel-linked');
+    if (old) old.remove();
+    c.disabled = !!why[n];
+    if (!why[n]) return;
+    c.checked = true;
+    var s = document.createElement('span');
+    s.className = 'hint rel-linked';
+    s.textContent = 'Si aggiorna insieme a ' + why[n];
+    row.appendChild(s);
   });
 }
 

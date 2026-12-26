@@ -735,7 +735,15 @@ logger = logging.getLogger(__name__)
 #          quanto l'archivio e OpenHAB non riparte da capo, nemmeno nel backup
 #          di un aggiornamento che non lo cambia. Una pausa rimasta da un backup
 #          interrotto si toglie all'avvio del controller (#1185).
-VERSION = "1.9.13"
+#   1.9.14 Aggiornamento di versione: una release puo' dichiarare servizi legati
+#          (requires). Con OpenHAB 5.3 si aggiorna sempre anche HABApp, se e'
+#          acceso, pure quando nel widget o nella Web UI lo si lascia fuori: fino
+#          alla 26.12.0 HABApp non conosce lo stato AUTHORIZATION_PENDING dei
+#          thing, non si collega piu' a OpenHAB e la termoregolazione si ferma.
+#          Nella Web UI la casella resta accesa e ferma, e il messaggio finale lo
+#          dice (#1328). Sulle nuove installazioni (template) OpenHAB 5.3.0 e
+#          HABApp 26.12.1 (#1327).
+VERSION = "1.9.14"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -2943,7 +2951,8 @@ async def releases_apply(background_tasks: BackgroundTasks, services: str = "", 
     ``services`` (opzionale, CSV): limita l'upgrade ai soli software indicati
     (conferma software-per-software). Se assente, aggiorna tutti quelli con una
     versione più recente disponibile. ``exclude`` (opzionale, CSV): li aggiorna
-    tutti tranne questi (il widget, Redmine #248). I servizi spenti ricevono solo
+    tutti tranne questi (il widget, Redmine #248). Un servizio legato a uno scelto
+    (``requires`` della release) si aggiorna comunque (#1328). I servizi spenti ricevono solo
     il tag, senza download (#247). Operazione su conferma utente: backup,
     migrazioni (solo upgrade completo), recreate con health-gate, rollback se fallisce."""
     if not config_manager.config.controller.releases_url:

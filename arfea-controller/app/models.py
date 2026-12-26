@@ -491,6 +491,9 @@ class ReleaseCheckResult(BaseModel):
     # release del percorso con migrazioni (pre/post o remove_volumes): una
     # release puo' avere solo quelle, senza software nuovo (Redmine #773)
     migrations: list[str] = Field(default_factory=list)
+    # servizi legati: chi aggiorna la chiave aggiorna anche i servizi elencati
+    # (campo ``requires`` delle release, Redmine #1328)
+    requires: dict[str, list[str]] = Field(default_factory=dict)
     notes: str = ""
     error: str = ""
 

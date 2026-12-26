@@ -1,7 +1,7 @@
 {
-  "_commento": "Manifest delle versioni CERTIFICATE per le centraline ARFEA. Va pubblicato su controller.releases_url (es. https://cloud.domoticaundici.it/ota/releases.json). 'releases' è ordinato dalla più vecchia alla più recente: l'ordine definisce il percorso di upgrade attraversato dall'apply. 'latest' indica la versione bersaglio. Ogni release elenca i tag immagine certificati, sempre esatti (mai :latest o una major mobile come :11: l'apply scarica solo quando il tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno dell'installazione); l'apply scrive SOLO questi tag in arfea.yml. Dal controller 1.8.8 i servizi spenti ricevono solo il tag, senza download: l'immagine arriva quando vengono accesi. 'controller_min' (opzionale) blocca l'upgrade se il controller è troppo vecchio. 'migrations' (opzionale) elenca le versioni che hanno script migrations/<versione>/pre.sh|post.sh bundlati nel tarball OTA. 'habapp_code' (opzionale) è il CODICE HABApp (regole+librerie) versionato a parte dall'immagine: {version, url, sha256} del tarball prodotto da script/build-habapp-tarball.sh. version = engine+revisione (es. 25.12.0 -> 25.12.1) e può avanzare anche a immagine habapp invariata. L'apply lo scarica, verifica lo sha256, lo spacchetta e ri-provisiona; nel diff/UI compare come pseudo-servizio 'habapp-code'. Assente = nessun aggiornamento di codice per quella release.",
+  "_commento": "Manifest delle versioni CERTIFICATE per le centraline ARFEA. Va pubblicato su controller.releases_url (es. https://cloud.domoticaundici.it/ota/releases.json). 'releases' è ordinato dalla più vecchia alla più recente: l'ordine definisce il percorso di upgrade attraversato dall'apply. 'latest' indica la versione bersaglio. Ogni release elenca i tag immagine certificati, sempre esatti (mai :latest o una major mobile come :11: l'apply scarica solo quando il tag cambia, quindi un tag mobile resta per sempre all'immagine del giorno dell'installazione); l'apply scrive SOLO questi tag in arfea.yml. Dal controller 1.8.8 i servizi spenti ricevono solo il tag, senza download: l'immagine arriva quando vengono accesi. 'controller_min' (opzionale) blocca l'upgrade se il controller è troppo vecchio. 'migrations' (opzionale) elenca le versioni che hanno script migrations/<versione>/pre.sh|post.sh bundlati nel tarball OTA. 'requires' (opzionale, dal controller 1.9.14) dice quali servizi non si separano: {\"openhab\": [\"habapp\"]} = chi aggiorna openhab aggiorna anche habapp, se è acceso; vuole controller_min 1.9.14. 'habapp_code' (opzionale) è il CODICE HABApp (regole+librerie) versionato a parte dall'immagine: {version, url, sha256} del tarball prodotto da script/build-habapp-tarball.sh. version = engine+revisione (es. 25.12.0 -> 25.12.1) e può avanzare anche a immagine habapp invariata. L'apply lo scarica, verifica lo sha256, lo spacchetta e ri-provisiona; nel diff/UI compare come pseudo-servizio 'habapp-code'. Assente = nessun aggiornamento di codice per quella release.",
   "channel": "stable",
-  "latest": "2026.12.06",
+  "latest": "2026.12.07",
   "releases": [
     {
       "version": "2026.07.03",
@@ -419,6 +419,40 @@
       "digests": {
         "openhab": "sha256:78bb11484098841c7a58fe101507b423d007ca0d17623dd2eea8fa26816a0f81",
         "habapp": "sha256:6f3ca0503c9590da4f4ac1d3e9399b41e933f649e02b34fde943877b0463a3a0",
+        "zwave-js-ui": "sha256:22a3375f3b27410588f9f29d07559fc0a35f97ffbef85c93330a80f8d6fa029b",
+        "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
+        "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",
+        "node-red": "sha256:828be222da3c61b10eebb85d5192d1da98e3e5d59c2fc1d7e9cd7958e0a69314",
+        "otbr": "sha256:7d8a197026c6cb69df505ff45fdb195af3aa0fdf49b3c3b929ed9ddb2129a90c"
+      },
+      "habapp_code": {
+        "version": "26.10.4",
+        "url": "https://cloud.domoticaundici.it/ota/habapp-26.10.4.tar.xz",
+        "sha256": "1cf3fd3d421e8b54d09e6758a5d79074278efc974e813e9164f97d2a71e6f7f5"
+      }
+    },
+    {
+      "version": "2026.12.07",
+      "date": "2026-12-26",
+      "notes": "OpenHAB 5.3.0 (prima 5.2.5) e motore HABApp 26.12.1 (prima 26.12.0) (Redmine #1327). Si aggiornano insieme: OpenHAB 5.3 ha uno stato nuovo dei thing, AUTHORIZATION_PENDING (per esempio l'account Alexa da ricollegare), e HABApp fino alla 26.12.0 con un thing cosi' non si collega piu' a OpenHAB; il controller aggiunge HABApp da solo (requires, Redmine #1328). Nessuna migrazione. Lette le note di rilascio e il codice: cambiano le basi (Karaf 4.5, Jetty 12, Jakarta EE 10), non le API che gli impianti usano. Da sapere: gli addon non ufficiali fatti per la 5.2 non funzionano; SmartThings e' riscritto e i suoi thing vanno rifatti; Mi IO ha cambiato nome a molti canali, i link vanno rifatti; ipcamera accetta gli eventi ONVIF solo dalla telecamera; Shelly RGBW2: color#hsb comanda anche acceso e luminosita'. Al primo avvio due avvisi nel log sui permessi di rsa_json_web_key.json e keystore: OpenHAB li sistema da solo. Correzioni che ci servivano: il binding Nuki non resta piu' appeso a un bridge che non risponde (#1156), e il bridge Z-Wave JS torna online dopo una modifica della configurazione (#1180). Codice HABApp e altre immagini come nella 2026.12.06. Provato in locale, senza rete: aggiornamento vero con le configurazioni di 43 impianti (tutti dalla 5.2.5, cinque anche dalla 5.2.3), con gli stessi item, thing, regole, collegamenti, addon, pagine e widget prima e dopo; persistenza su SQLite; memoria, circa 45 MB in piu'; prova-habapp.sh con HABApp 26.12.0 e 26.12.1, nessun errore nuovo; installazione nuova con lo skeleton, addon dal kar, regole e pulsanti del widget; MQTT andata e ritorno; Z-Wave JS e Nuki con dispositivi finti.",
+      "controller_min": "1.9.14",
+      "requires": {
+        "openhab": [
+          "habapp"
+        ]
+      },
+      "images": {
+        "openhab": "openhab/openhab:5.3.0",
+        "habapp": "spacemanspiff2007/habapp:26.12.1",
+        "zwave-js-ui": "zwavejs/zwave-js-ui:11.27.3",
+        "mosquitto": "eclipse-mosquitto:2.1.2-alpine",
+        "zigbee2mqtt": "koenkk/zigbee2mqtt:2.14.4",
+        "node-red": "nodered/node-red:5.0.7-24-minimal",
+        "otbr": "openthread/border-router:sha-9802eb8"
+      },
+      "digests": {
+        "openhab": "sha256:143fea51ea25de03e852645c01b67439c2a73e1327ac95404ef4552e78e4a5b5",
+        "habapp": "sha256:f8f5d73e1e2d44f2da46550aaab2d1ebe19cccc145c95245c5241ec2f0d25f4c",
         "zwave-js-ui": "sha256:22a3375f3b27410588f9f29d07559fc0a35f97ffbef85c93330a80f8d6fa029b",
         "mosquitto": "sha256:75d6662dee52c947dc9dd9c29f1d8d7ffef78ddaf38001caa09755681e8bbc98",
         "zigbee2mqtt": "sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a",
