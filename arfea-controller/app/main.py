@@ -742,7 +742,9 @@ logger = logging.getLogger(__name__)
 #          thing, non si collega piu' a OpenHAB e la termoregolazione si ferma.
 #          Nella Web UI la casella resta accesa e ferma, e il messaggio finale lo
 #          dice (#1328). Sulle nuove installazioni (template) OpenHAB 5.3.0 e
-#          HABApp 26.12.1 (#1327).
+#          HABApp 26.12.1 (#1327). Il backup con la pausa dei servizi (#1185, scritto
+#          sopra nella 1.9.13) arriva agli impianti solo ora: il pacchetto 1.9.13
+#          pubblicato era stato costruito prima di quella modifica.
 VERSION = "1.9.14"
 
 # -- Globals initialised at startup -----------------------------------------

@@ -2243,7 +2243,7 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
    1.8.4): stima l'archivio per eccesso e, se non c'è posto, **toglie i backup
    locali vecchi**, dal più vecchio. Se non basta nemmeno così si ferma lì, con
    l'impianto acceso, e lo dice.
-1. Mette **in pausa** i servizi che girano (dal controller 1.9.13, Redmine #1185;
+1. Mette **in pausa** i servizi che girano (dal controller 1.9.14, Redmine #1185;
    `docker pause`): i processi si congelano dove sono e i file non cambiano mentre si
    scrive l'archivio. Un servizio che non si mette in pausa si ferma, come prima.
 2. Crea un `tar.gz` di `/opt/docker_store`, **cifrato con age** (`.tar.gz.age`,
@@ -2252,7 +2252,8 @@ curl -s -H "X-API-Key: $K" localhost:8888/api/system/info
    (riavvia solo quelli che si erano dovuti fermare)
 4. Carica su WebDAV (se configurato)
 
-Fino al 1.9.12 il backup fermava e ricreava tutti i container: OpenHAB ripartiva da
+Fino al 1.9.13 il backup fermava e ricreava tutti i container (il pacchetto 1.9.13
+pubblicato era stato costruito prima di questa modifica): OpenHAB ripartiva da
 capo, e l'impianto restava fermo per minuti a ogni backup e a ogni aggiornamento di
 versione. Ora il fermo dura quanto l'archivio, e in un aggiornamento OpenHAB riparte
 solo se la release ne cambia la versione. Cosa resta da sapere:
