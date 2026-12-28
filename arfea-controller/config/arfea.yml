@@ -89,6 +89,8 @@ habapp: {}
 # un access point: ci si collega e si apre http://<address>:8888 per configurare
 # una rete nuova. Si spegne da solo quando la rete torna (riprova ogni
 # retry_seconds, ma mai con qualcuno collegato). Configurabile dalla Web UI.
+# Non parte mai col cavo LAN collegato, ne' se la scheda wifi fa gia' da access
+# point per altri dispositivi (hostapd, create_ap).
 # Richiede NetworkManager sull'host: scripts/arfea-network-nm.sh.
 access_point:
   enabled: true

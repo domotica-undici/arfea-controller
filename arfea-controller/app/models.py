@@ -129,8 +129,8 @@ class AccessPointConfig(BaseModel):
     Si accende da solo quando la rete wifi configurata non si trova (o quando
     non c'e' ne' wifi configurato ne' LAN), cosi' ci si collega direttamente
     alla centralina per configurare una rete nuova; si spegne da solo quando la
-    rete torna. La rete dell'AP deve stare in 192.168.0.0/16: da li' il
-    controller chiede la API key, come dalla LAN (10.x e 172.16.x sono fidate).
+    rete torna. Mai col cavo LAN collegato, ne' dove la scheda fa gia' da access
+    point per altri dispositivi. La rete dell'AP deve stare in 192.168.0.0/16.
     """
     enabled: bool = True
     ssid: str = ""                      # vuoto = ARFEA-<ultime 4 cifre del MAC wifi>

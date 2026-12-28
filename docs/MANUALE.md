@@ -1934,10 +1934,30 @@ Lo script riprende la configurazione in uso (stesso MAC e stesso client-id DHCP,
 quindi **stesso IP**, oppure lo stesso IP statico), salva i file netplan in
 `/var/backups/arfea-network/<data>/` e spegne systemd-networkd. Il passaggio
 gira in un'unità systemd: se la sessione SSH cade, arriva comunque in fondo; se
-entro 90 s il gateway non risponde, rimette tutto com'era da solo. Log in
-`/var/log/arfea-network.log`. Senza questo passaggio le schede della Web UI
-mostrano "NetworkManager non installato" e il resto del controller funziona
-come prima.
+entro 90 s il gateway non risponde, rimette tutto com'era da solo. Con `--boot`
+il controllo lo fa un servizio al riavvio (`arfea-network-verifica`): se entro 4
+minuti il router non risponde, torna indietro da solo. Log in
+`/var/log/arfea-network.log`.
+
+**Centralina in rete col wifi (dal controller 1.9.16, Redmine #1352).** Se il wifi
+che collega la centralina al router è scritto in netplan, lo script lo porta a
+NetworkManager insieme al cavo: stessa rete, stessa password, stesso IP. Prima lo
+perdeva. Su Ubuntu 24.04 lo script di prima falliva sempre, anche col cavo, e con
+`--boot` avrebbe lasciato la centralina senza rete: da Ubuntu 23.10 NetworkManager
+salva i suoi profili in `/etc/netplan/90-NM-*.yaml`, e lo script li cancellava
+insieme agli altri. Su una centralina con Ubuntu 24.04 si usa solo lo script della
+1.9.16 o più nuovo.
+
+Lo script si ferma prima di cambiare qualcosa se: il router non risponde già
+adesso, systemd-networkd gestisce anche altre schede, la rete wifi usa un accesso
+aziendale (utente e password). Una scheda wifi che fa da access point per altri
+dispositivi resta com'è.
+
+Se il wifi è l'unica strada per arrivare alla centralina, il passaggio si fa con
+qualcuno sul posto.
+
+ Senza questo passaggio le schede della Web UI mostrano "NetworkManager non
+installato" e il resto del controller funziona come prima.
 
 **DHCP bloccato su Ubuntu 20.04 (Redmine #537).** NetworkManager 1.22, quello delle
 ODROID-C4 con Ubuntu 20.04, ha un client DHCP interno difettoso. Se il router non
@@ -1983,19 +2003,58 @@ scollega e cancella la rete configurata. Con **LAN e wifi attivi insieme vince
 la LAN** (metrica 100 contro 600): il traffico passa dal cavo e il wifi resta di
 riserva. Se il cavo si stacca, il traffico passa sul wifi da solo.
 
+**Ripristino automatico del wifi (dal controller 1.9.16, Redmine #1352).** Vale
+quando la scheda wifi **collega la centralina al router**, chiunque la gestisca:
+NetworkManager, netplan o `wpa_supplicant@`. Nasce da un impianto dove la chiavetta
+si è ricollegata al router ma non ha più ricevuto un indirizzo: la centralina è
+rimasta fuori rete 35 minuti, finché non le hanno tolto la corrente (Redmine #1347).
+
+| Quando | Cosa fa il controller |
+|---|---|
+| Da 3 minuti senza collegamento o senza indirizzo | Rifà il collegamento al router |
+| Indirizzo presente ma router muto da 10 minuti | Rifà il collegamento al router |
+| Dopo altri 3 minuti ancora niente | Fa ripartire la scheda USB: la prima volta solo la parte wifi, le volte dopo tutta la chiavetta |
+| Ancora niente | Ripete tutto dopo 30 minuti, poi 1, 2, 4 ore, poi ogni 6 ore |
+| La rete non si vede (router spento, centralina spostata) | Non tocca niente: la scheda è sana e rientra da sola |
+| La scheda non vede nessuna rete da 15 minuti | Fa ripartire la scheda |
+| La scheda è sparita dal sistema da 2 minuti, ma la chiavetta è inserita | Fa ripartire la chiavetta |
+
+Una scheda wifi non USB non si può far ripartire: si rifà solo il collegamento. Se la
+gestisce un programma che il controller non riconosce (per esempio
+`/etc/network/interfaces`), il guasto si segnala e basta. La centralina **non si
+riavvia mai da sola**. Lo stato è nella scheda *Wifi*; quello che è stato fatto resta
+nello storico delle riparazioni (`GET /api/system/repairs`). Sulla centralina:
+
+```bash
+docker logs arfea-controller 2>&1 | grep -E "wifi_guard|Riparazione automatica \(rete\)"
+journalctl -u arfea-wifi-reset      # le volte che ha fatto ripartire la scheda USB
+```
+
+**A cosa serve la scheda wifi.** Il controller lo legge dalla configurazione, a ogni
+minuto, e si comporta così:
+
+| La scheda wifi | Ripristino automatico | Access point di emergenza |
+|---|---|---|
+| Collega la centralina al router, gestita da NetworkManager | Sì | Sì, se manca anche la LAN |
+| Collega la centralina al router, gestita da netplan o altro | Sì | No |
+| Fa da access point per altri dispositivi (`create_ap`, `hostapd`, un profilo NetworkManager fatto a mano) | No, non si tocca | **Mai**, nemmeno se il cavo si stacca |
+| Libera | — | Sì, se manca la LAN |
+
 **Access point di emergenza.** Serve a raggiungere la centralina quando non la
 si trova in rete (cliente che cambia router, password wifi cambiata, centralina
 nuova senza cavo). Il watchdog del controller:
 
 | Situazione | Cosa fa |
 |---|---|
-| Rete wifi configurata ma assente da `grace_seconds` (default 2 min) | Accende l'AP |
+| **LAN collegata col cavo** | Non accende mai l'AP, nemmeno se la rete wifi configurata manca (dal 1.9.16) |
+| Rete wifi configurata ma non si vede da `grace_seconds` (default 2 min), LAN scollegata | Accende l'AP |
+| Rete wifi configurata che si vede ma non fa entrare (password cambiata, router bloccato), LAN scollegata | Prima prova il ripristino automatico, poi accende l'AP: circa 8 minuti (dal 1.9.16) |
 | Nessuna rete wifi configurata **e** LAN scollegata da `grace_seconds` | Accende l'AP |
 | AP acceso, **nessuno collegato**, ogni `retry_seconds` (default 5 min) | Spegne l'AP ~10-20 s, cerca la rete: se c'è si collega e l'AP resta spento, altrimenti lo riaccende |
 | AP acceso con **qualcuno collegato** | Non tocca nulla (sta configurando) |
-| AP acceso, nessuna rete wifi configurata, LAN tornata | Spegne l'AP |
+| AP acceso, LAN tornata, nessuno collegato | Spegne l'AP |
 | AP che non parte (profilo che NetworkManager non accetta, indirizzo in conflitto) | Riprova dopo `retry_seconds`, non a ogni giro |
-| Wifi accesa e con un indirizzo, ma gestita da un altro programma (systemd-networkd di netplan, create_ap) | Non la tocca mai: niente AP e niente *Collega* sulla scheda (dal 1.9.12) |
+| La scheda fa già da access point per altri dispositivi, o la gestisce netplan | Niente AP e niente *Collega* dalla Web UI |
 
 Fino al 1.9.11, su un impianto con la wifi di netplan e senza cavo, il watchdog
 credeva la centralina fuori rete e provava ad accendere l'AP ogni 10 secondi. La
@@ -2032,9 +2091,10 @@ cerca la rete.
 impianti vecchi hanno un AP permanente per i propri dispositivi (per esempio su
 `wlan0`, servizio `create_ap` con `/etc/create_ap.conf`).
 Per non litigare con NetworkManager la scheda è esclusa (`unmanaged-devices=
-interface-name:wlan0` in `NetworkManager.conf`), quindi il controller non la può
-usare: niente wifi client né AP di emergenza, e conviene spegnerlo (*Abilitato*
-off) per non avere tentativi falliti a ogni caduta della LAN. Trappola: se in
+interface-name:wlan0` in `NetworkManager.conf`). Dal controller 1.9.16 la scheda si
+riconosce da sola e l'AP di emergenza non parte; su un controller più vecchio
+conviene spegnerlo (*Abilitato* off), per non avere tentativi falliti a ogni caduta
+della LAN. Trappola: se in
 NetworkManager la radio wifi è spenta (`nmcli radio wifi` → `disabled`,
 `WirelessEnabled=false` in `/var/lib/NetworkManager/NetworkManager.state`), a ogni
 avvio NM rimette il blocco rfkill anche sulla scheda esclusa e create_ap esce con

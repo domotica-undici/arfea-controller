@@ -750,7 +750,20 @@ logger = logging.getLogger(__name__)
 #          manuale in docs/. In script/ resta una copia per chi usa ancora il
 #          nome vecchio. NEW scripts/update.sh: chiede al controller di
 #          aggiornarsi e aspetta la fine (#1330).
-VERSION = "1.9.15"
+#   1.9.16 NEW app/wifi_guard.py: la scheda wifi che collega la centralina al
+#          router si ripristina da sola, chiunque la gestisca. Una chiavetta si
+#          era ricollegata al router senza piu' ricevere un indirizzo, e la
+#          centralina e' rimasta fuori rete finche' non le hanno tolto la
+#          corrente (#1347). Ora: si rifa' il collegamento, poi si fa ripartire la
+#          scheda USB, poi si riprova sempre piu' di rado (storico in
+#          /api/system/repairs). Il mestiere della scheda (client, access point per
+#          altri dispositivi, libera) si legge dalla configurazione: prima un wifi
+#          di netplan che perdeva l'indirizzo sembrava libero. L'access point di
+#          emergenza non parte mai col cavo LAN collegato, ne' dove la scheda fa
+#          gia' da access point per altri dispositivi. Il passaggio a NetworkManager
+#          (arfea-network-nm.sh) porta anche il wifi di netplan, e su Ubuntu 24.04
+#          non cancella piu' i profili appena creati (#1352).
+VERSION = "1.9.16"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -1747,7 +1760,7 @@ def network_status():
 
 @app.post("/api/network/nm/install", response_model=OperationResponse, dependencies=[Depends(verify_api_key)])
 def network_nm_install(body: NmInstallRequest):
-    """Installa NetworkManager e ci passa la LAN, come arfea-network-nm.sh da SSH
+    """Installa NetworkManager e ci passa LAN e wifi, come arfea-network-nm.sh da SSH
     (Redmine #199). Gira sull'host in un'unità transitoria; l'avanzamento sta in
     /api/network/status → install."""
     ok, msg = host_network.nm_install(boot=body.mode == "boot")

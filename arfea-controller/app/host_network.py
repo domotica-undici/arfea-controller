@@ -17,7 +17,9 @@ AP NetworkManager smette di scansionare, quindi da solo non tornerebbe mai alla
 rete configurata. Il watchdog accende l'AP quando la rete wifi manca da
 grace_seconds (o quando non c'e' ne' wifi configurato ne' LAN), e con l'AP
 acceso riprova la rete ogni retry_seconds, ma solo se nessuno e' collegato
-all'AP: chi e' collegato sta configurando e non va buttato fuori.
+all'AP: chi e' collegato sta configurando e non va buttato fuori. Con la LAN
+collegata col cavo l'AP non parte mai: alla centralina ci si arriva gia' da li'
+(Redmine #1352).
 
 Modifiche alla LAN: prima di applicarle si crea un checkpoint di NetworkManager
 con rollback automatico. Se entro CONFIRM_SECONDS nessuno conferma (dal vecchio
@@ -28,11 +30,13 @@ DHCP bloccato: lo stesso watchdog, anche senza wifi, riattiva il profilo della
 LAN quando il cavo e' collegato ma da LAN_DHCP_GRACE manca l'indirizzo
 (Redmine #537).
 
-Wifi di un altro programma: una scheda wifi accesa, con un IPv4, su cui
-NetworkManager non ha una sua connessione (systemd-networkd di netplan,
-create_ap) non si tocca: niente access point, niente connessione dalla Web UI.
-Un access point che non parte si riprova dopo retry_seconds, non a ogni giro
-(Redmine #1177).
+Mestiere della scheda wifi: lo legge wifi_guard.py dalla configurazione. Una
+scheda che fa da access point per altri dispositivi, o che collega la centralina
+al router ma la gestisce un altro (systemd-networkd di netplan), qui non si usa:
+niente access point di emergenza, niente connessione dalla Web UI. La scheda che
+collega la centralina, chiunque la gestisca, si ripristina quando perde la rete
+(WifiGuard, Redmine #1352). Un access point che non parte si riprova dopo
+retry_seconds, non a ogni giro (Redmine #1177).
 """
 from __future__ import annotations
 
@@ -46,13 +50,20 @@ import threading
 import time
 from typing import Optional
 
-from . import heal
+from . import heal, wifi_guard
 
 logger = logging.getLogger(__name__)
 
 LAN_CON = "arfea-lan"
-WIFI_CON = "arfea-wifi"
-AP_CON = "arfea-ap"
+WIFI_CON = wifi_guard.WIFI_CON
+AP_CON = wifi_guard.AP_CON
+
+# Come si collega la centralina a una rete wifi: l'indirizzo IPv4 e' obbligatorio
+# (senza, per NetworkManager il collegamento e' fallito e si rifa' da solo, invece
+# di restare collegato senza indirizzo), i tentativi non finiscono mai, e la scheda
+# non va in risparmio energetico (Redmine #1352).
+WIFI_KEEP = ["ipv4.may-fail", "no", "connection.autoconnect-retries", "0",
+             "802-11-wireless.powersave", "2"]
 
 CONFIRM_SECONDS = 120        # tempo per confermare una modifica alla LAN
 TICK_SECONDS = 10            # passo del watchdog
@@ -80,15 +91,7 @@ _ST_ACTIVATED = 100
 # Accesso all'host
 # ---------------------------------------------------------------------------
 
-def _host(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    """Esegue cmd con i binari e la rete dell'host (mount + network namespace)."""
-    try:
-        return subprocess.run(
-            ["nsenter", "-t", "1", "-m", "-n", "--", *cmd],
-            capture_output=True, text=True, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, "", f"timeout dopo {timeout}s")
+_host = wifi_guard._host
 
 
 def _nmcli(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -209,16 +212,15 @@ def _client_profiles() -> list[dict]:
 
 
 def wifi_device() -> Optional[str]:
-    for d in _devices():
-        if d["type"] == "wifi":
-            return d["device"]
-    return None
+    card = wifi_guard.main_card()
+    return card.device if card else None
 
 
 def _is_physical_wired(dev: str) -> bool:
     """Scheda cablata vera: ha un device fisico e non e' wifi (niente veth/bridge)."""
     base = f"/proc/1/root/sys/class/net/{dev}"
-    return os.path.exists(f"{base}/device") and not os.path.exists(f"{base}/wireless")
+    return os.path.exists(f"{base}/device") and not (
+        os.path.exists(f"{base}/wireless") or os.path.exists(f"{base}/phy80211"))
 
 
 def lan_device() -> Optional[str]:
@@ -254,46 +256,6 @@ def _lan_up() -> bool:
         except OSError:
             continue
     return False
-
-
-def _operstate(dev: str) -> str:
-    """Stato del link come lo vede il kernel ('up', 'down', ...); vuoto se non si legge."""
-    try:
-        with open(f"/proc/1/root/sys/class/net/{dev}/operstate") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
-
-
-def _kernel_ipv4(dev: str) -> list[str]:
-    """Indirizzi IPv4 globali della scheda come li vede il kernel (anche se la
-    scheda non e' di NetworkManager)."""
-    res = _host(["ip", "-4", "-o", "addr", "show", "dev", dev, "scope", "global"], timeout=10)
-    out = []
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if "inet" in parts and parts.index("inet") + 1 < len(parts):
-            out.append(parts[parts.index("inet") + 1])
-    return out
-
-
-def _external_wifi(devs: Optional[list[dict]] = None) -> Optional[str]:
-    """La scheda wifi accesa, con un IPv4 globale, su cui NetworkManager non ha
-    una sua connessione: la gestisce un altro (systemd-networkd di netplan,
-    ifupdown). Vuol dire «rete presente», e quella scheda il controller non la
-    tocca mai: un `nmcli connection up` la toglierebbe a chi la gestisce, e la
-    centralina uscirebbe dalla rete, VPN compresa. Su un impianto con la wifi di
-    netplan e senza cavo il watchdog la credeva giu' e provava ad accendere
-    l'access point ogni 10 secondi, da settimane (Redmine #1177)."""
-    for d in (devs if devs is not None else _devices()):
-        if d["type"] != "wifi":
-            continue
-        st = d["state"]
-        if not (st.startswith(("unmanaged", "unavailable", "disconnected")) or "externally" in st):
-            continue
-        if _operstate(d["device"]) == "up" and _kernel_ipv4(d["device"]):
-            return d["device"]
-    return None
 
 
 def _carrier(dev: str) -> bool:
@@ -409,7 +371,8 @@ class HostNetworkManager:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-        self.mode = "unknown"            # client | ap | idle | disabled | no-wifi | no-nm
+        self.guard = wifi_guard.WifiGuard(config_manager)
+        self.mode = "unknown"            # client | ap | idle | disabled | external | no-wifi | no-nm
         self.note = ""
         self._down_since: Optional[float] = None
         self._ap_since: Optional[float] = None
@@ -422,6 +385,7 @@ class HostNetworkManager:
         self._lan_noip_since: Optional[float] = None   # LAN col cavo ma senza IPv4 da...
         self._lan_kick_at: Optional[float] = None      # ultima riattivazione del profilo
         self._lan_kick_failed = False
+        self._profile_checked = False
         self.op = {"state": "idle", "message": ""}   # ultima operazione wifi/LAN
         # Passaggio a NetworkManager avviato dalla Web UI: modo e punto del log
         # da cui leggere (le righe prima sono di passaggi precedenti).
@@ -484,10 +448,17 @@ class HostNetworkManager:
         logger.error("%s", note)
         return False
 
+    @staticmethod
+    def _not_ours(refresh: bool = False) -> str:
+        """Perche' la scheda wifi da qui non si usa (e' di qualcun altro); vuoto se si puo'."""
+        card = wifi_guard.main_card(refresh)
+        return card.describe() if card and card.external else ""
+
     def _ap_up(self, dev: str, reason: str) -> bool:
-        if _external_wifi() == dev:
-            self.note = (f"Access point non avviato: la wifi {dev} la gestisce un altro programma "
-                         "(systemd-networkd di netplan, create_ap, ...), non NetworkManager")
+        why = self._not_ours(refresh=True)
+        ap = wifi_guard.permanent_ap()        # anche su un'altra scheda
+        if why or ap:
+            self.note = f"Access point non avviato. {why or ap.describe()}"
             logger.warning("%s", self.note)
             return False
         conflict = ap_lan_conflict(self.ap_cfg.address)
@@ -591,7 +562,9 @@ class HostNetworkManager:
     def status(self) -> dict:
         ok, msg = nm_available()
         if not ok:
-            return {"available": False, "message": msg, "install": self.nm_install_status()}
+            return {"available": False, "message": msg, "install": self.nm_install_status(),
+                    "wifi": self._card_status(wifi_guard.main_card()),
+                    "watchdog": {"mode": self.mode, "note": self.note}}
         lan = self.lan_status()
         wifi = self.wifi_status()
         cps = _checkpoints()
@@ -637,18 +610,32 @@ class HostNetworkManager:
             "current": _dev_ip(show),
         }
 
+    def _card_status(self, card: Optional[wifi_guard.WifiCard]) -> dict:
+        """Mestiere della scheda e stato del ripristino automatico."""
+        if card is None:
+            return {"device": "", "mode": "none", "role": "", "manager": "",
+                    "guard": self.guard.status()}
+        out = {"device": card.device, "mode": "external", "role": card.role, "manager": card.manager,
+               "ssid": "", "signal": None, "ip": None, "configured": [],
+               "guard": self.guard.status()}
+        if card.external:
+            info = _host(["iw", "dev", card.device, "info"], timeout=10).stdout
+            m = re.search(r"^\s*ssid (.+)$", info, re.M)
+            out["ssid"] = m.group(1) if m else ", ".join(n["ssid"] for n in card.networks)
+            out["ip"] = {"addresses": wifi_guard.kernel_ipv4(card.device), "gateway": "", "dns": []}
+            out["connected"] = wifi_guard.operstate(card.device) == "up"
+        return out
+
     def wifi_status(self) -> dict:
-        dev = wifi_device()
-        if not dev:
-            return {"device": "", "mode": "none"}
+        card = wifi_guard.main_card()
+        base = self._card_status(card)
+        if card is None or card.external:
+            return base
+        dev = card.device
         show = _device_show(dev)
         state = _state_code(show.get("GENERAL.STATE", ""))
         conn = show.get("GENERAL.CONNECTION", "")
         profiles = _client_profiles()
-        if _external_wifi() == dev:
-            return {"device": dev, "mode": "external", "ssid": "", "signal": None,
-                    "ip": {"addresses": _kernel_ipv4(dev), "gateway": "", "dns": []},
-                    "configured": []}
         if conn == AP_CON and state >= 40:
             mode = "ap"
         elif state == _ST_ACTIVATED:
@@ -667,7 +654,7 @@ class HostNetworkManager:
                 if len(f) >= 2 and f[0] == "*":
                     signal = int(f[1] or 0)
         return {
-            "device": dev,
+            **base,
             "mode": mode,
             "ssid": ssid,
             "signal": signal,
@@ -704,6 +691,9 @@ class HostNetworkManager:
         dev = wifi_device()
         if not dev:
             return {"networks": [], "cached": False, "age": 0, "message": "Nessuna scheda wifi"}
+        why = self._not_ours()
+        if why:
+            return {"networks": [], "cached": False, "age": 0, "message": why}
         with self._lock:
             ap_on = self.wifi_status()["mode"] == "ap"
             if ap_on and not force:
@@ -729,9 +719,9 @@ class HostNetworkManager:
         dev = wifi_device()
         if not dev:
             return False, "Nessuna scheda wifi"
-        if _external_wifi() == dev:
-            return False, (f"La wifi {dev} la gestisce un altro programma (systemd-networkd di netplan, "
-                           "create_ap, ...), non NetworkManager: da qui non si tocca")
+        why = self._not_ours(refresh=True)
+        if why:
+            return False, f"Da qui non si può collegare a un'altra rete. {why}"
         if self.op.get("state") == "running":
             return False, "Operazione gia' in corso"
         self.op = {"state": "running", "message": f"Connessione a {ssid}..."}
@@ -757,6 +747,7 @@ class HostNetworkManager:
                     # La LAN (metrica 100) vince sempre sul wifi
                     "ipv4.route-metric", "600", "ipv6.route-metric", "600",
                     "ipv4.dns-priority", "100", "ipv6.dns-priority", "100",
+                    *WIFI_KEEP,
                     "802-11-wireless.hidden", "yes" if hidden else "no"]
             if password:
                 mgmt = "sae" if ("WPA3" in sec and "WPA2" not in sec and "WPA1" not in sec) else "wpa-psk"
@@ -786,6 +777,8 @@ class HostNetworkManager:
                 why = "password errata"
             elif "No network with SSID" in err or "not found" in err:
                 why = "rete non trovata"
+            elif "IP configuration could not be reserved" in err:
+                why = "il router non ha dato un indirizzo"
             else:
                 why = err
             _nmcli("connection", "delete", tmp)
@@ -816,7 +809,7 @@ class HostNetworkManager:
         if not dev:
             return False, "Nessuna scheda wifi"
         with self._lock:
-            if _external_wifi() != dev:
+            if not self._not_ours(refresh=True):
                 self._scan_before_ap(dev)
             if not self._ap_up(dev, "acceso a mano dalla Web UI"):
                 return False, self.note
@@ -831,7 +824,7 @@ class HostNetworkManager:
             self.mode, self.note = "idle", "Access point spento a mano"
             dev = wifi_device()
             for p in _client_profiles():
-                if dev and _external_wifi() != dev:
+                if dev and not self._not_ours():
                     _nmcli("--wait", "30", "connection", "up", p["name"], "ifname", dev, timeout=40)
                 break
         return True, "Access point spento"
@@ -964,29 +957,51 @@ class HostNetworkManager:
                 logger.warning("Watchdog wifi: %s", exc)
             self._stop.wait(TICK_SECONDS)
 
+    def _keep_profile(self) -> None:
+        """Il profilo wifi fatto da un controller precedente prende le impostazioni
+        di WIFI_KEEP: una volta per avvio, solo se gli mancano, e valgono dal
+        prossimo collegamento (la rete in uso non si tocca)."""
+        names = WIFI_KEEP[::2]
+        now = _con_show(WIFI_CON, ",".join(names))
+        # powersave: "2 (disable)" fino a NetworkManager 1.4x, poi "disable"
+        have = [now.get(k, "").split(" ")[0].replace("disable", "2") for k in names]
+        if not now or have == WIFI_KEEP[1::2]:
+            return
+        res = _nmcli("connection", "modify", WIFI_CON, *WIFI_KEEP)
+        if res.returncode == 0:
+            logger.info("Wifi: il profilo %s ora vuole un indirizzo e riprova sempre", WIFI_CON)
+        else:
+            logger.warning("Wifi: profilo %s non aggiornato: %s", WIFI_CON, _err(res))
+
     def _tick(self) -> None:
+        if wifi_guard.network_switching():
+            self.note = "Passaggio della rete a NetworkManager in corso"
+            self._down_since = None
+            return
+        card = wifi_guard.main_card()
+        ap_on = bool(card) and self._ap_since is not None
+        # Il ripristino vale anche dove NetworkManager non c'e'
+        self.guard.check(card, busy=ap_on or self.op.get("state") == "running")
         ok, msg = nm_available()
         if not ok:
             self.mode, self.note = "no-nm", msg
             return
         devs = _devices()
         self._check_lan_dhcp(devs)
-        wdev = next((d for d in devs if d["type"] == "wifi"), None)
-        if not wdev:
-            self.mode, self.note = "no-wifi", "Nessuna scheda wifi"
+        if not self._profile_checked:
+            self._profile_checked = True
+            self._keep_profile()
+        if card is None:
+            self.mode, self.note = "no-wifi", self.guard.note or "Nessuna scheda wifi"
             return
-        dev = wdev["device"]
-        if _external_wifi([wdev]) == dev:
-            # wifi di netplan/systemd-networkd: e' la rete della centralina, non
-            # si tocca e non serve l'access point (Redmine #1177)
+        dev = card.device
+        why = self._not_ours()
+        if why:
+            # Access point per altri dispositivi, o wifi di netplan: la scheda e' di
+            # qualcun altro e l'access point di emergenza non serve (#1177, #1352)
             if self.mode != "external":
-                logger.warning("Wifi %s gestita fuori da NetworkManager (systemd-networkd di netplan, "
-                               "create_ap, ...): il controller non la tocca e non accende "
-                               "l'access point", dev)
-            self.mode = "external"
-            self.note = (f"La wifi {dev} la gestisce un altro programma (systemd-networkd di netplan, "
-                         "create_ap, ...), non NetworkManager: il controller non la tocca e non "
-                         "accende l'access point")
+                logger.info("%s", why)
+            self.mode, self.note = "external", self.guard.note or why
             self._down_since = None
             return
         show = _device_show(dev)
@@ -1001,7 +1016,7 @@ class HostNetworkManager:
         if state == _ST_ACTIVATED and conn in names:
             if self.mode != "client":
                 logger.info("Wifi: collegata a %s", conn)
-            self.mode, self.note = "client", ""
+            self.mode, self.note = "client", self.guard.note
             self._down_since = None
             return
 
@@ -1021,21 +1036,24 @@ class HostNetworkManager:
             quiet = now - max(self._ap_since, self._last_station, self._last_try)
             if now < self._hold_until:
                 return
-            if profiles and quiet >= cfg.retry_seconds:
-                self._try_client(dev, profiles)
-            elif not profiles and lan_up and quiet >= cfg.grace_seconds:
+            if lan_up and quiet >= cfg.grace_seconds:
+                # Col cavo collegato l'access point non serve: se c'e' una rete
+                # wifi configurata, NetworkManager torna a cercarla da solo
                 self._ap_down()
-                self.mode, self.note = "idle", "LAN collegata e nessuna wifi da cercare: access point spento"
-                logger.info("Access point spento: LAN collegata, nessuna rete wifi configurata")
+                self.mode, self.note = "idle", "LAN collegata: access point spento"
+                logger.info("Access point spento: la LAN è collegata")
+            elif profiles and quiet >= cfg.retry_seconds:
+                self._try_client(dev, profiles)
             return
 
         # ne' collegata ne' access point
+        self._ap_since = None
         if not cfg.enabled:
-            self.mode, self.note = "disabled", "Access point di emergenza disattivato"
+            self.mode, self.note = "disabled", self.guard.note or "Access point di emergenza disattivato"
             self._down_since = None
             return
-        if not profiles and lan_up:
-            self.mode, self.note = "idle", ""
+        if lan_up or wifi_guard.permanent_ap():
+            self.mode, self.note = "idle", self.guard.note
             self._down_since = None
             return
         if self._down_since is None:
@@ -1048,8 +1066,17 @@ class HostNetworkManager:
         self.note = (f"Rete {target} non raggiungibile da {int(waited)} s" if profiles
                      else f"Nessuna rete configurata e LAN scollegata da {int(waited)} s")
         if waited >= cfg.grace_seconds:
+            # Se la rete si vede, prima si prova a rientrarci: con l'access point
+            # acceso la scheda non lo potrebbe fare
+            if profiles and card.role == "client":
+                self.guard.look(card)
+                if not self.guard.tried():
+                    self.note = self.guard.note or self.note
+                    return
             self._scan_before_ap(dev)
-            reason = (f"rete {target} non trovata" if profiles
+            reason = (f"rete {target} visibile ma la connessione non riesce"
+                      if profiles and self.guard.seen == "visible"
+                      else f"rete {target} non trovata" if profiles
                       else "nessuna rete wifi configurata e LAN scollegata")
             self._ap_up(dev, reason)
 
@@ -1115,6 +1142,7 @@ class HostNetworkManager:
         c'e' si collega; altrimenti riaccende l'AP."""
         self._last_try = time.monotonic()
         self._ap_down()
+        self.guard.reset_before_retry(dev)
         time.sleep(2)
         nets = self._do_scan(dev)
         visible = {n["ssid"] for n in nets}

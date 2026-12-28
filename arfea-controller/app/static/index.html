@@ -369,6 +369,7 @@
             <div id="wifiState" class="status-bar status-idle">Caricamento...</div>
             <div id="wifiOp"></div>
             <div id="wifiConfigured"></div>
+            <div id="wifiConnect">
             <h3>Collegati a una rete</h3>
             <div id="wifiApWarn" class="status-bar status-running" style="display:none">Sei collegato tramite l'access point della centralina: collegandola a una rete wifi l'access point si spegne e perderai la connessione. Se la rete funziona ritrovi la centralina l&igrave; (indirizzo assegnato dal router, oppure dalla LAN); se non funziona l'access point si riaccende in pochi secondi.</div>
             <button class="btn btn-ghost btn-block" id="btnWifiScan" onclick="scanWifi(false)">Cerca reti</button>
@@ -379,12 +380,13 @@
             <label class="chk-row" style="cursor:pointer"><input type="checkbox" id="wifiHidden"><span class="radio-label">Rete nascosta</span></label>
             <button class="btn btn-green btn-block" id="btnWifiConnect" onclick="connectWifi()">Collega</button>
             <p class="hint">Se la centralina ha anche il cavo LAN collegato, il traffico passa dalla LAN: il wifi resta di riserva.</p>
+            </div>
           </div>
 
           <div class="card" id="apCard" style="display:none">
             <h2>Access point di emergenza</h2>
             <div id="apState" class="status-bar status-idle">Caricamento...</div>
-            <p class="hint">Si accende da solo quando la rete wifi configurata non si trova per pi&ugrave; di <b id="apGraceTxt">2 minuti</b> (oppure quando non c'&egrave; n&eacute; wifi configurato n&eacute; LAN). Collegati all'access point e apri l'indirizzo indicato per configurare una rete nuova. Quando la rete torna l'access point si spegne da solo, ma non finch&eacute; qualcuno &egrave; collegato.</p>
+            <p class="hint">Si accende da solo quando la rete wifi configurata non si trova per pi&ugrave; di <b id="apGraceTxt">2 minuti</b> (oppure quando non c'&egrave; n&eacute; wifi configurato n&eacute; LAN). Col cavo LAN collegato non si accende mai. Collegati all'access point e apri l'indirizzo indicato per configurare una rete nuova. Quando la rete torna l'access point si spegne da solo, ma non finch&eacute; qualcuno &egrave; collegato.</p>
             <label class="switch-row"><span>Abilitato</span><input type="checkbox" id="apEnabled"></label>
             <label class="field-label" for="apSsid">Nome della rete (SSID)</label>
             <input class="lp-input" id="apSsid">
@@ -1036,6 +1038,7 @@ function refreshNetStatus(fillForms) {
     if (!st.available) {
       unav.style.display = 'block';
       unav.textContent = st.message || 'Gestione rete non disponibile';
+      if (st.wifi && st.wifi.role === 'ap') unav.textContent += '. La wifi ' + st.wifi.device + ' fa da access point per altri dispositivi: resta com\'è.';
       ['lanBox', 'wifiCard', 'apCard'].forEach(function(id) { document.getElementById(id).style.display = 'none'; });
       return st;
     }
@@ -1066,11 +1069,14 @@ function renderNmInstall(st) {
   if (!running && nmPolling) { clearInterval(nmPolling); nmPolling = null; }
 
   if (inst.state === 'idle') {
-    if (st.available) { el.innerHTML = ''; return; }
+    // Il wifi che collega la centralina e' ancora di netplan: si puo' passare anche lui
+    var w = st.wifi || {}, wifiNetplan = w.role === 'client' && (w.manager === 'networkd' || w.manager === 'wpa');
+    if (st.available && !wifiNetplan) { el.innerHTML = ''; return; }
     el.innerHTML =
       '<div class="info-row" style="display:block; line-height:1.5">' +
+      (wifiNetplan ? 'Questa centralina sta in rete col wifi <b>' + esc(w.ssid) + '</b>, gestito da netplan. ' : '') +
       'Per gestire da qui LAN, wifi e access point di emergenza serve NetworkManager. ' +
-      'L\'installazione scarica i pacchetti (serve internet), passa la LAN a NetworkManager ' +
+      'L\'installazione scarica i pacchetti (serve internet), passa a NetworkManager il cavo e il wifi in uso ' +
       '<b>tenendo lo stesso indirizzo IP</b> e, se entro 90 secondi il router non risponde, ' +
       'rimette tutto com\'era da sola. Durante il passaggio questa pagina può non rispondere per qualche secondo.</div>' +
       '<div style="display:flex; gap:6px; flex-wrap:wrap">' +
@@ -1085,7 +1091,7 @@ function renderNmInstall(st) {
     head = '<div class="status-bar status-running"><span class="spinner"></span><b>Passaggio a NetworkManager in corso</b> (' +
       inst.elapsed + ' s)' + (inst.activity ? '<div style="font-size:.85em; opacity:.8; margin-top:4px">' + esc(inst.activity) + '</div>' : '') + '</div>';
   } else if (inst.state === 'ok' && inst.reboot_needed) {
-    head = '<div class="status-bar status-completed"><b>Pronto.</b> NetworkManager è installato: la LAN passa a NetworkManager al prossimo riavvio.' +
+    head = '<div class="status-bar status-completed"><b>Pronto.</b> NetworkManager è installato: la rete passa a NetworkManager al prossimo riavvio.' +
       '<div style="margin-top:8px"><button class="btn btn-blue" onclick="confirmReboot()">Riavvia ora</button></div></div>';
   } else if (inst.state === 'ok') {
     head = '<div class="status-bar status-completed"><b>Fatto.</b> La rete è gestita da NetworkManager: qui sotto LAN, wifi e access point.</div>';
@@ -1098,8 +1104,8 @@ function renderNmInstall(st) {
 
 function nmInstall(mode) {
   var msg = mode === 'now'
-    ? 'Installare NetworkManager e passarci subito la LAN?\n\nL\'indirizzo IP resta lo stesso. Se entro 90 secondi il router non risponde, la rete torna da sola com\'era. La pagina può non rispondere per qualche secondo.'
-    : 'Installare NetworkManager adesso e passarci la LAN al prossimo riavvio?';
+    ? 'Installare NetworkManager e passarci subito la rete (cavo e wifi)?\n\nL\'indirizzo IP resta lo stesso. Se entro 90 secondi il router non risponde, la rete torna da sola com\'era. La pagina può non rispondere per qualche secondo.'
+    : 'Installare NetworkManager adesso e passarci la rete (cavo e wifi) al prossimo riavvio?';
   if (!confirm(msg)) return;
   document.getElementById('netInstall').innerHTML = '<div class="status-bar status-running"><span class="spinner"></span>Avvio...</div>';
   apiSend('/network/nm/install', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ mode: mode }) }).then(function(r) {
@@ -1133,7 +1139,8 @@ function renderLan(lan, fillForms) {
     html += infoRow('Gateway', esc(cur.gateway || '-'));
     html += infoRow('DNS', esc((cur.dns || []).join(', ') || '-'));
   }
-  if (!lan.managed) html += '<div class="status-bar status-failed">La LAN non &egrave; gestita da NetworkManager: eseguire lo script arfea-network-nm.sh sulla centralina.</div>';
+  // Col pulsante d'installazione qui sopra l'avviso sarebbe un doppione
+  if (!lan.managed && !document.getElementById('netInstall').innerHTML) html += '<div class="status-bar status-failed">La LAN non &egrave; gestita da NetworkManager: eseguire lo script arfea-network-nm.sh sulla centralina.</div>';
   document.getElementById('lanState').innerHTML = html;
   document.getElementById('btnLanApply').disabled = !lan.managed;
   if (!fillForms) return;
@@ -1226,16 +1233,25 @@ function renderWifi(st) {
     cls = 'status-running'; text = 'Access point acceso: la scheda wifi non &egrave; collegata a nessuna rete';
   } else if (w.mode === 'connecting') {
     cls = 'status-running'; text = '<span class="spinner"></span>Connessione in corso...';
+  } else if (w.mode === 'external' && w.role === 'ap') {
+    cls = w.connected ? 'status-completed' : 'status-running';
+    text = 'Fa da access point per altri dispositivi' + (w.ssid ? ': rete <b>' + esc(w.ssid) + '</b>' : '') + (w.connected ? '' : ' (ora &egrave; ferma)') +
+      '<br>Il controller non la tocca, e l\'access point di emergenza non parte';
   } else if (w.mode === 'external') {
-    cls = 'status-completed';
-    text = 'Accesa, ma la gestisce un altro programma (systemd-networkd di netplan, create_ap...), ' +
-      'non NetworkManager: il controller non la tocca e non accende l\'access point<br>' +
-      esc(((w.ip || {}).addresses || []).join(', '));
+    cls = w.connected ? 'status-completed' : 'status-running';
+    text = (w.connected ? 'Collegata' : 'Non collegata') + (w.ssid ? ' a <b>' + esc(w.ssid) + '</b>' : '') + '<br>' +
+      esc(((w.ip || {}).addresses || []).join(', ') || 'senza indirizzo') +
+      '<br><small>La gestisce ' + (w.manager === 'networkd' ? 'netplan' : 'un altro programma') + ', non NetworkManager: qui si pu&ograve; solo guardare</small>';
   } else {
     text = 'Non collegata';
   }
   var note = st.watchdog && st.watchdog.note;
-  if (note && w.mode !== 'client' && w.mode !== 'external') text += '<br><small>' + esc(note) + '</small>';
+  var guard = w.guard || {};
+  if (guard.note) {
+    cls = 'status-running';
+    text += '<br>' + esc(guard.note) + (guard.attempts && guard.attempts.length ? '<br><small>Ripristino automatico: ' + esc(guard.attempts.join(', ')) + '</small>' : '');
+  } else if (note && w.mode !== 'client' && w.mode !== 'external') text += '<br><small>' + esc(note) + '</small>';
+  document.getElementById('wifiConnect').style.display = w.mode === 'external' ? 'none' : 'block';
   el.className = 'status-bar ' + cls;
   el.innerHTML = text + '<br><small>Scheda ' + esc(w.device) + '</small>';
 
@@ -1247,7 +1263,7 @@ function renderWifi(st) {
   document.getElementById('btnWifiConnect').disabled = op.state === 'running';
 
   var conf = w.configured || [];
-  document.getElementById('wifiConfigured').innerHTML = conf.length
+  document.getElementById('wifiConfigured').innerHTML = w.mode === 'external' ? '' : conf.length
     ? infoRow('Rete configurata', '<b>' + esc(conf.join(', ')) + '</b> <button class="btn btn-danger-ghost btn-small" onclick="forgetWifi()">Dimentica</button>')
     : infoRow('Rete configurata', 'nessuna');
   document.getElementById('wifiApWarn').style.display = viaAp(st) ? 'block' : 'none';
@@ -1311,7 +1327,8 @@ function forgetWifi() {
 
 function renderAp(st, fillForms) {
   var ap = st.access_point, card = document.getElementById('apCard');
-  if (!st.wifi || !st.wifi.device) { card.style.display = 'none'; return; }
+  // La scheda e' di qualcun altro: qui non c'e' niente da accendere
+  if (!st.wifi || !st.wifi.device || st.wifi.mode === 'external') { card.style.display = 'none'; return; }
   card.style.display = 'block';
   var el = document.getElementById('apState');
   var ip = (ap.address || '').split('/')[0];
