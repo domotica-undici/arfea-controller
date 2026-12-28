@@ -2,15 +2,15 @@
 ###############################################################################
 # Sicurezza delle centraline, dal PC, per la flotta (Redmine #776, #779, #797, #799, #802, #807, #825, #1239).
 #
-#   ./script/sicurezza-centraline.sh aggiornamenti <bersagli> [--apply]
-#   ./script/sicurezza-centraline.sh aggiornamenti <bersagli> --rollback [--apply]
-#   ./script/sicurezza-centraline.sh rilievo <bersagli>
-#   ./script/sicurezza-centraline.sh password-openhab <bersagli> [--apply]
-#   ./script/sicurezza-centraline.sh cestini <bersagli> [--apply]
-#   ./script/sicurezza-centraline.sh servizi-vecchi <bersagli> [--forza] [--apply]
-#   ./script/sicurezza-centraline.sh chiavi-vpn <bersagli> [--apply]
-#   ./script/sicurezza-centraline.sh oh2 <bersagli> [--parte pacchetto|log4j|nginx|firewall] [--apply]
-#   ./script/sicurezza-centraline.sh oh2 <bersagli> --parte nginx|firewall --togli [--apply]
+#   ./scripts/sicurezza-centraline.sh aggiornamenti <bersagli> [--apply]
+#   ./scripts/sicurezza-centraline.sh aggiornamenti <bersagli> --rollback [--apply]
+#   ./scripts/sicurezza-centraline.sh rilievo <bersagli>
+#   ./scripts/sicurezza-centraline.sh password-openhab <bersagli> [--apply]
+#   ./scripts/sicurezza-centraline.sh cestini <bersagli> [--apply]
+#   ./scripts/sicurezza-centraline.sh servizi-vecchi <bersagli> [--forza] [--apply]
+#   ./scripts/sicurezza-centraline.sh chiavi-vpn <bersagli> [--apply]
+#   ./scripts/sicurezza-centraline.sh oh2 <bersagli> [--parte pacchetto|log4j|nginx|firewall] [--apply]
+#   ./scripts/sicurezza-centraline.sh oh2 <bersagli> --parte nginx|firewall --togli [--apply]
 #
 # bersagli: --centralina <nome> (anche piu' volte), --tutte (inventario di
 # arfea-manager), --host <alias di ~/.ssh/config> (anche piu' volte).
@@ -48,7 +48,7 @@
 #   detto se la chiave e' quella in uso. Con --apply mette a root:root 600 i file di
 #   /etc/openvpn; la VPN non si ferma ne' si riavvia. Le copie non le tocca mai.
 # oh2: pacchetto di sicurezza per le centraline con OpenHAB 2 nativo, senza
-#   controller (lo fa script/sicurezza-oh2.sh sull'host, #802). pacchetto (il
+#   controller (lo fa scripts/sicurezza-oh2.sh sull'host, #802). pacchetto (il
 #   default) fa con un solo riavvio di OpenHAB: log4j (Log4Shell, #806), nginx
 #   (OpenHAB resta sulla 8080 ma solo su 127.0.0.1; da fuori la 8080 passa da un
 #   nginx che dalla LAN lascia passare solo l'uso; il nginx di openHABian su
@@ -58,7 +58,7 @@
 #   nativo acceso non fa niente. --togli (con --parte nginx o firewall) rimette
 #   com'era: OpenHAB sulla 8080 per tutti e il nginx di prima, o niente firewall.
 #
-# Il lavoro sull'host lo fa script/sicurezza-host.sh, copiato in /tmp per la
+# Il lavoro sull'host lo fa scripts/sicurezza-host.sh, copiato in /tmp per la
 # durata del giro: il perche' di ogni esclusione e' scritto li'.
 #
 # Opzioni: --inventario FILE, --chiedi-sudo (password di sudo per gli host che
@@ -68,7 +68,7 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-HOSTSCRIPT="$REPO/script/sicurezza-host.sh"
+HOSTSCRIPT="$REPO/scripts/sicurezza-host.sh"
 INV="$REPO/../arfea-manager/hosts.json"
 CMD=${1:-}; shift || true
 CENTRALINE=(); HOSTS=(); ALL=false; APPLY=false; ROLLBACK=false
@@ -108,7 +108,7 @@ if $TOGLI && { [[ $CMD != oh2 || ${#PARTI[@]} -ne 1 ]] || [[ ${PARTI[0]} != ngin
   echo "--togli vale solo per oh2 con una --parte nginx o firewall"; exit 1
 fi
 if [[ $CMD == oh2 ]]; then
-  HOSTSCRIPT="$REPO/script/sicurezza-oh2.sh"
+  HOSTSCRIPT="$REPO/scripts/sicurezza-oh2.sh"
   [[ ${#PARTI[@]} -gt 0 ]] || PARTI=(pacchetto)
 fi
 # Password nuove di OpenHAB: sul PC, accanto alla chiave dell'OTA, mai a schermo

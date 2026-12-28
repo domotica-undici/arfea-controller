@@ -14,7 +14,7 @@
 #   - curl, tar/xz disponibili; esecuzione come root (sudo)
 #
 # USO INTERATTIVO:
-#   sudo ./script/install.sh
+#   sudo ./scripts/install.sh
 #
 # USO NON-INTERATTIVO (env), es. da un provisioning host:
 #   sudo ARFEA_NONINTERACTIVE=1 \
@@ -28,7 +28,7 @@
 #        ARFEA_OPENHAB_DEVICES="/dev/ttyAML1:/dev/rs485,/dev/ttyUSB1:/dev/ttyUSB1"  # porte OpenHAB extra (csv) \
 #        ARFEA_OTBR_DEVICE="/dev/ttyACM0" ARFEA_OTBR_INFRA_IF="end0" \
 #        ARFEA_AP_PASSWORD="…"        # opzionale: password AP wifi (se assente, generata) \
-#        ./script/install.sh
+#        ./scripts/install.sh
 #
 # NB: nessun segreto è incluso nel repo. La password admin di OpenHAB è generata
 #     con openssl a runtime e salvata solo in locale in

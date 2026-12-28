@@ -2,10 +2,10 @@
 ###############################################################################
 # SSH solo con la chiave, sulle centraline e sui server (Redmine #770).
 #
-#   ./script/ssh-solo-chiave.sh --centralina <nome> [--centralina <nome> ...] [--apply]
-#   ./script/ssh-solo-chiave.sh --host <alias ssh> [--host <alias> ...] [--apply]
-#   ./script/ssh-solo-chiave.sh --tutte [--inventario hosts.json] [--apply]
-#   ./script/ssh-solo-chiave.sh <bersagli> --rollback [--apply]
+#   ./scripts/ssh-solo-chiave.sh --centralina <nome> [--centralina <nome> ...] [--apply]
+#   ./scripts/ssh-solo-chiave.sh --host <alias ssh> [--host <alias> ...] [--apply]
+#   ./scripts/ssh-solo-chiave.sh --tutte [--inventario hosts.json] [--apply]
+#   ./scripts/ssh-solo-chiave.sh <bersagli> --rollback [--apply]
 #
 # Gira dal PC. Oggi le centraline accettano anche la password, e la password
 # dell'utente openhab era la stessa ovunque: chi la conosce entra su tutte.

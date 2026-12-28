@@ -2,8 +2,8 @@
 ###############################################################################
 # Seriale ttyAML1 delle ODROID-C4 con Armbian: controllo e ripristino (Redmine #397).
 #
-#   ./script/ripara-ttyaml1.sh --centralina <alias> [--centralina <alias> ...] [--apply] [--senza-riavvio]
-#   ./script/ripara-ttyaml1.sh --ip 10.0.0.2-70 [--inventario FILE] [--apply] [--senza-riavvio]
+#   ./scripts/ripara-ttyaml1.sh --centralina <alias> [--centralina <alias> ...] [--apply] [--senza-riavvio]
+#   ./scripts/ripara-ttyaml1.sh --ip 10.0.0.2-70 [--inventario FILE] [--apply] [--senza-riavvio]
 #   sudo bash ripara-ttyaml1.sh --qui [--apply] [--senza-riavvio]
 #
 # La UART A della C4 (pin 8 e 10: modulo Z-Wave, XBee di Undici) con Armbian

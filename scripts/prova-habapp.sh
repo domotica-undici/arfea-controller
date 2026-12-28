@@ -9,7 +9,7 @@
 #
 # Tira su in docker OpenHAB (l'immagine del template, con lo skeleton), mosquitto
 # e HABApp con regole e librerie del sottoinsieme distribuito e i params di prova
-# di script/prova-habapp/params (un termostato per modello, carichi, irrigazione).
+# di scripts/prova-habapp/params (un termostato per modello, carichi, irrigazione).
 # Cinque casi:
 #   A  motore vecchio + codice vecchio, OpenHAB appena nato    (la base)
 #   B  motore nuovo   + codice vecchio                         (solo immagine nuova)
@@ -21,7 +21,7 @@
 # impianti stanno nei .items del cliente), non dal motore.
 #
 # Uso:
-#   ./script/prova-habapp.sh [--vecchio <rev>] [--secondi N] [--tieni]
+#   ./scripts/prova-habapp.sh [--vecchio <rev>] [--secondi N] [--tieni]
 #     --vecchio  revisione git con il codice e l'immagine HABApp di partenza
 #                (default HEAD: si prova la copia di lavoro contro l'ultimo commit)
 #     --secondi  quanto gira ogni caso (default 200: tre giri delle regole a minuto)
@@ -36,7 +36,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-# shellcheck source=script/habapp-subset.sh
+# shellcheck source=scripts/habapp-subset.sh
 source "$SCRIPT_DIR/habapp-subset.sh"
 
 REV=HEAD SECS=200 KEEP=false
@@ -62,7 +62,8 @@ img_of() { grep -oE "\"$1:[^\"]+\"" | tr -d '"' | head -1; }
 OH_IMG=$(img_of openhab/openhab < "$TEMPLATE")
 NEW_IMG=$(img_of spacemanspiff2007/habapp < "$TEMPLATE")
 OLD_IMG=$(git -C "$REPO_DIR" show "$REV:arfea-controller/config/arfea.yml" | img_of spacemanspiff2007/habapp)
-OLD_VER=$(git -C "$REPO_DIR" show "$REV:script/habapp-subset.sh" | sed -n 's/^HABAPP_VER="\(.*\)"/\1/p')
+# Le revisioni di prima del 28/12/2026 hanno script/ (Redmine #1330)
+OLD_VER=$({ git -C "$REPO_DIR" show "$REV:scripts/habapp-subset.sh" 2>/dev/null || git -C "$REPO_DIR" show "$REV:script/habapp-subset.sh"; } | sed -n 's/^HABAPP_VER="\(.*\)"/\1/p')
 MQ_IMG=$(img_of eclipse-mosquitto < "$TEMPLATE")
 [[ -n "$OH_IMG" && -n "$NEW_IMG" && -n "$OLD_IMG" && -n "$OLD_VER" && -n "$MQ_IMG" ]] \
   || die "immagini o versione del codice non trovate (template, $REV)"

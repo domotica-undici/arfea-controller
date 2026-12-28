@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Lato centralina di script/chiavetta-zwave.py (Redmine #1231, #1234): non si lancia a mano.
+"""Lato centralina di scripts/chiavetta-zwave.py (Redmine #1231, #1234): non si lancia a mano.
 
 Lo manda chiavetta-zwave.py via ssh a python3, da root, e ci mette davanti FILE: il testo della
 regola e dello script per OpenHAB 2. L'ultima riga è sempre ESITO|stato|nota.

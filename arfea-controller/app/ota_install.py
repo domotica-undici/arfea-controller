@@ -21,7 +21,7 @@ Lo stato «aggiornamento in sospeso» (.update-pending.json) sostituisce lo
 il controller nuovo e' partito, e un tarball che non ci arriva si riprova al
 massimo MAX_ATTEMPTS volte.
 
-Il guardiano sull'host (script/arfea-controller-guard.sh) fa il rebuild e
+Il guardiano sull'host (scripts/arfea-controller-guard.sh) fa il rebuild e
 controlla ogni 5 minuti che il container del controller ci sia: lo installa
 install_host_guard() a ogni avvio del controller, solo se e' cambiato.
 """
@@ -49,7 +49,7 @@ HASH_FILE = ".update_hash"
 GUARD_EVENTS = ".guard-events"
 MAX_ATTEMPTS = 2
 
-GUARD_SRC = "script/arfea-controller-guard.sh"
+GUARD_SRC = "scripts/arfea-controller-guard.sh"
 GUARD_MARKER = b"# arfea-controller-guard: fine"
 GUARD_BIN = "/usr/local/sbin/arfea-controller-guard"
 GUARD_SERVICE = "/etc/systemd/system/arfea-controller-guard.service"

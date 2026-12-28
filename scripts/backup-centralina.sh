@@ -4,7 +4,7 @@
 # Gira sul PC, o dallo Script Hub, che a fine esecuzione fa scaricare il file
 # al browser. Niente WebDAV: l'archivio arriva solo qui.
 #
-#   ./script/backup-centralina.sh --centralina <alias> [--centralina <alias>] [--ferma] [--dest DIR]
+#   ./scripts/backup-centralina.sh --centralina <alias> [--centralina <alias>] [--ferma] [--dest DIR]
 #
 # Riconosce da solo com'e' fatta la centralina:
 #   - col controller: l'archivio e' quello del controller (/opt/docker_store senza

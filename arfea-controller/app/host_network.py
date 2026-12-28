@@ -2,7 +2,7 @@
 
 Il controller non configura la rete da se': la fa configurare a NetworkManager
 sull'host, entrando nei suoi namespace con nsenter e usando nmcli/busctl/iw
-dell'host (vedi script/arfea-network-nm.sh, che fa il passaggio da
+dell'host (vedi scripts/arfea-network-nm.sh, che fa il passaggio da
 netplan/systemd-networkd a NetworkManager). La configurazione vera vive quindi
 nei profili di NetworkManager, che restano validi anche a controller spento;
 in arfea.yml sta solo la configurazione dell'access point.
@@ -62,7 +62,7 @@ LAN_DHCP_RETRY = 1800        # se non basta, si riprova ogni mezz'ora
 
 # Passaggio a NetworkManager lanciato dalla Web UI (Redmine #199): lo stesso
 # script che si lancerebbe da SSH, in un'unita' systemd transitoria dell'host.
-NM_SCRIPT_REL = "arfea-controller/script/arfea-network-nm.sh"   # sotto data_path
+NM_SCRIPT_REL = "arfea-controller/scripts/arfea-network-nm.sh"   # sotto data_path
 NM_INSTALL_UNIT = "arfea-network-install"
 NM_INSTALL_RC = "/run/arfea-network-install.rc"                  # codice d'uscita
 NM_LOG = "/var/log/arfea-network.log"                           # lo scrive lo script
@@ -154,7 +154,7 @@ def nm_available() -> tuple[bool, str]:
     if res.returncode in (126, 127) or "No such file" in (res.stderr or ""):
         return False, ("NetworkManager non è installato su questa centralina: si installa "
                        "da qui sotto, oppure con sudo "
-                       "/opt/docker_store/arfea-controller/script/arfea-network-nm.sh")
+                       "/opt/docker_store/arfea-controller/scripts/arfea-network-nm.sh")
     return False, f"NetworkManager non attivo sull'host ({_err(res)})"
 
 

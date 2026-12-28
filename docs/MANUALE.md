@@ -77,7 +77,7 @@ L'installer assume un host **già pronto**:
 Da una copia del repository, sulla centralina preparata:
 
 ```bash
-sudo ./script/install.sh
+sudo ./scripts/install.sh
 ```
 
 L'installer chiede (o legge da variabili d'ambiente): **API Key** (generata se
@@ -108,7 +108,7 @@ sudo ARFEA_NONINTERACTIVE=1 \
      ARFEA_UPDATE_URL="https://cloud.domoticaundici.it/ota/arfea-controller.tar.xz" \
      ARFEA_RELEASES_URL="https://cloud.domoticaundici.it/ota/releases.json" \
      ARFEA_ZWAVE_DEVICE="/dev/ttyACM0" \
-     ./script/install.sh
+     ./scripts/install.sh
 ```
 
 Variabili: `ARFEA_API_KEY`, `ARFEA_SERVICES`, `ARFEA_UPDATE_URL`,
@@ -277,8 +277,8 @@ restava senza controller (Redmine #397). Ora sta in `/boot/overlay-user/` con
 `user_overlays=` in `/boot/armbianEnv.txt`, dove un aggiornamento non lo tocca. Per
 le centraline installate prima, e dopo ogni giro di aggiornamenti:
 ```bash
-./script/ripara-ttyaml1.sh --ip 10.0.0.2-70            # prova a vuoto: chi l'ha persa, chi la perderà
-./script/ripara-ttyaml1.sh --ip 10.0.0.2-70 --apply    # overlay in overlay-user, riavvio dove manca
+./scripts/ripara-ttyaml1.sh --ip 10.0.0.2-70            # prova a vuoto: chi l'ha persa, chi la perderà
+./scripts/ripara-ttyaml1.sh --ip 10.0.0.2-70 --apply    # overlay in overlay-user, riavvio dove manca
 ```
 L'`--apply` prova prima l'overlay sul dtb del kernel installato (`fdtoverlay`), tiene
 una copia di `armbianEnv.txt` in `/root`, riavvia solo dove `/dev/ttyAML1` manca (non
@@ -340,6 +340,13 @@ vuoto e all'avvio torna al default; prima va corretto a mano.
   SHA256 con l'ultimo applicato (`.update_hash`) e, se diverso, lo applica e si
   riavvia. Se l'hash è invariato non fa nulla.
 - **Manuale da UI:** pulsante *"Aggiorna Controller"* nella sezione Sistema.
+- **Manuale da terminale** (dal controller **1.9.15**, Redmine #1330): fa la stessa cosa
+  del pulsante, mostra i passi e aspetta la fine.
+  ```bash
+  # sulla board
+  sudo bash /opt/docker_store/arfea-controller/scripts/update.sh           # aggiorna
+  sudo bash /opt/docker_store/arfea-controller/scripts/update.sh --stato   # versione e ultimo esito
+  ```
 - **Manuale da API:**
   ```bash
   # sulla board (K = la API key, vedi §7)
@@ -370,7 +377,7 @@ file vuoti.
   l'aggiornamento a mano).
 - **Il guardiano** (`/usr/local/sbin/arfea-controller-guard`, unità
   `arfea-controller-guard.service` e `.timer`). Lo installa il controller a ogni
-  avvio, solo se è cambiato, da `script/arfea-controller-guard.sh`.
+  avvio, solo se è cambiato, da `scripts/arfea-controller-guard.sh`.
   - **Nel rebuild** tiene l'immagine del controller che gira (se è sano) come
     `arfea-controller:prev` (fino alla 1.8.16 solo se coincideva con `:latest`), fa `sync` dopo la build e controlla che nell'immagine nuova `app/main.py` sia
     quello del MANIFEST (se no rifà la build senza cache). Poi aspetta
@@ -455,8 +462,8 @@ journalctl -t arfea-update -f      # aspetta "Container arfea-controller Started
 Con un tarball **≥ 1.8.16** il passo 6 lo fa meglio il guardiano (tiene
 `:prev`, controlla l'immagine, aspetta health e torna indietro se serve):
 `sync; systemd-run --unit=arfea-selfupdate --collect --wait /bin/bash
-/opt/docker_store/arfea-controller/script/arfea-controller-guard.sh rebuild`.
-Più semplice ancora, dal PC: `./script/ripara-controller.sh --centralina <alias>
+/opt/docker_store/arfea-controller/scripts/arfea-controller-guard.sh rebuild`.
+Più semplice ancora, dal PC: `./scripts/ripara-controller.sh --centralina <alias>
 --apply --forza --tarball <tarball>` fa tutta la procedura, passi 1-6 compresi
 ([§10.1](#101-aggiornamenti--controller)).
 
@@ -522,7 +529,7 @@ gira spesso su un kernel a 64 bit ([§4.9](#49-raspberry-pi-col-controller)).
 aggiornamento lascia l'immagine vecchia di ogni servizio aggiornato e, se cambia OpenHAB,
 la copia tar dell'userdata che l'immagine OpenHAB scrive in `openhab/userdata/backup`
 (300-620 MB). Quando l'aggiornamento è riuscito e ha scaricato almeno un'immagine, il
-controller lancia sull'host `script/pulizia-post-migrazione.sh --apply --dopo-aggiornamento`
+controller lancia sull'host `scripts/pulizia-post-migrazione.sh --apply --dopo-aggiornamento`
 (arriva col tarball del controller) nell'unità transitoria `arfea-pulizia`, che va avanti
 anche se il controller si riavvia. Lo script aspetta fino a 30 minuti che OpenHAB sia sano
 e che non ci siano backup o altri aggiornamenti in corso, poi fa la parte di manutenzione
@@ -580,13 +587,13 @@ cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-
    (`HABApp/config/loader.py` e i validator dei modelli). Una conversione tolta ferma
    HABApp dove il file vecchio c'è ancora (2026.10.02, Redmine #828).
 3. Se servono fix, scrivi gli script in `migrations/<versione>/pre.sh` (e/o
-   `post.sh`) — contratto in [migrations/README.md](migrations/README.md).
+   `post.sh`) — contratto in [migrations/README.md](../migrations/README.md).
    **Rigenera e ripubblica il tarball** del controller (le migrazioni viaggiano lì).
 4. **Collauda su una centralina di test** (apply reale).
 5. Porta `latest` alla nuova versione in `releases.json` e pubblicalo. La release nuova
    va **prima** di `2026.08-ESEMPIO`: l'ordine della lista è il percorso di upgrade, e
    dopo l'esempio si attraverserebbero le sue migrazioni.
-6. **Digest delle immagini** (consigliato): `./script/publish-ota.sh --digests` stampa il
+6. **Digest delle immagini** (consigliato): `./scripts/publish-ota.sh --digests` stampa il
    blocco `"digests": {...}` della release `latest`, da incollare accanto a `"images"`.
    Con il digest l'apply scarica esattamente l'immagine collaudata, anche se qualcuno
    ripubblica lo stesso tag. La prova a vuoto di `publish-ota.sh` li confronta col registro.
@@ -598,10 +605,10 @@ firmano con minisign; le centraline rifiutano un file senza firma valida. Serve
 
 ```bash
 # sul PC
-./script/build-update-tarball.sh        # chiede la passphrase, scrive anche .minisig
-./script/build-habapp-tarball.sh        # solo se cambia il codice HABApp
-./script/publish-ota.sh                 # prova a vuoto: firme controllate con le chiavi delle centraline
-./script/publish-ota.sh --apply         # firma releases.json se serve, carica file + firme
+./scripts/build-update-tarball.sh        # chiede la passphrase, scrive anche .minisig
+./scripts/build-habapp-tarball.sh        # solo se cambia il codice HABApp
+./scripts/publish-ota.sh                 # prova a vuoto: firme controllate con le chiavi delle centraline
+./scripts/publish-ota.sh --apply         # firma releases.json se serve, carica file + firme
 ```
 
 Gli script si rifiutano se in `arfea-controller/app/keys/` ci sono chiavi di prova
@@ -637,7 +644,7 @@ ignora il campo.
 
 ### 4.7 Migrazione da centralina esistente → arfea-controller
 
-Lo script [script/migrate-to-controller.sh](script/migrate-to-controller.sh) porta
+Lo script [scripts/migrate-to-controller.sh](../scripts/migrate-to-controller.sh) porta
 una centralina **già esistente** dentro la struttura `arfea-controller`. Riconosce
 da solo il punto di partenza e agisce di conseguenza:
 
@@ -665,7 +672,7 @@ sudo MIGRATE_SKIP_SPACE_CHECK=1 bash migrate-to-controller.sh   # salta il contr
 sudo MIGRATE_OH_UPGRADE=1 bash migrate-to-controller.sh   # docker: OpenHAB all'immagine del template (0 = mai)
 ```
 
-**Dopo la migrazione:** [script/migrate-finish.py](script/migrate-finish.py) aspetta che
+**Dopo la migrazione:** [scripts/migrate-finish.py](../scripts/migrate-finish.py) aspetta che
 OpenHAB abbia finito di partire (al primo avvio è lento), avvia i servizi rimasti fermi
 (di solito HABApp), reimporta la UI ARFEA, mette la pagina del controller al posto della
 vecchia `page_amministrazione` e riavvia Node-RED, i cui nodi openHAB non riprovano dopo
@@ -693,7 +700,7 @@ zwave-js-ui che pubblica senza retain: i valori mandati mentre OpenHAB ripartiva
 persi, e un suo riavvio li ripubblica.
 
 **Pulizia, a impianto confermato in esercizio:**
-[script/pulizia-post-migrazione.sh](script/pulizia-post-migrazione.sh) (Redmine #305), dal PC
+[scripts/pulizia-post-migrazione.sh](../scripts/pulizia-post-migrazione.sh) (Redmine #305), dal PC
 o dallo Script Hub con `--centralina <alias>` (ripetibile: lo script va da solo via ssh a
 ognuna), oppure sulla centralina da root. Per default è una prova a vuoto che elenca cosa
 toglierebbe; `--apply` toglie il backup
@@ -1059,7 +1066,7 @@ suo e non lo gestisce il controller. A migrazione finita lo script:
 - esclude `deasy/mariadb/database` dal backup del controller. Copiato a caldo sarebbe
   inutilizzabile, e il database lo salva a mano chi gestisce deasy.
 
-**Undici nativo → docker**: [script/deasy-to-docker.sh](script/deasy-to-docker.sh) (prova a
+**Undici nativo → docker**: [scripts/deasy-to-docker.sh](../scripts/deasy-to-docker.sh) (prova a
 vuoto per default, `--apply` per eseguire). Prende il **kit**, cioè Dockerfile, compose,
 lighttpd, libreria RXTX, Java e watchdog copiati da un impianto dove Undici gira già in
 docker, e l'immagine `deasy-deasy` caricata con `docker load`. Porta in
@@ -1144,8 +1151,8 @@ Trappole viste sullo stesso impianto, prima di approvare i thing Home Assistant:
 > sempre verificato il funzionamento dopo l'avvio. Verifica anche i parametri di
 > connessione (OpenHAB/MQTT) in `openhab/conf/habapp/config.yml`.
 
-> Lo script è **incluso nel tarball** (`arfea-controller/script/migrate-to-controller.sh`):
-> se lo lanci dalla directory del repo/`script/` con il tarball accanto lo usa
+> Lo script è **incluso nel tarball** (`arfea-controller/scripts/migrate-to-controller.sh`):
+> se lo lanci dalla directory del repo/`scripts/` con il tarball accanto lo usa
 > direttamente, altrimenti lo rigenera al volo con `build-update-tarball.sh`.
 
 ### 4.8 Raspberry con OpenHAB nativo (senza controller)
@@ -1159,7 +1166,7 @@ HABApp (~1,2 GB), e da OpenHAB 2.x le regole che chiamano script dell'host con `
 oppure reinstallando la Raspberry con Raspberry Pi OS a 64 bit su una microSD nuova
 ([§4.9](#49-raspberry-pi-col-controller)).
 
-**Pulizia:** [script/pulizia-raspberry.sh](script/pulizia-raspberry.sh) (Redmine #325),
+**Pulizia:** [scripts/pulizia-raspberry.sh](../scripts/pulizia-raspberry.sh) (Redmine #325),
 dal PC o dallo Script Hub con `--centralina <alias>` (ripetibile), oppure sulla Raspberry
 da root. Per default è una prova a vuoto; `--apply` toglie:
 
@@ -1670,7 +1677,7 @@ qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HAB
 (`.to_tuple()`). Le regole scritte a mano per un impianto (`accessControl/`,
 `infraRed/`, le regole native copiate da una migrazione) il controller non le tocca:
 prima di passare un impianto a HABApp 26 si controlla che non usino quelle API.
-`./script/prova-habapp.sh` fa girare il codice in locale sui due motori.
+`./scripts/prova-habapp.sh` fa girare il codice in locale sui due motori.
 
 Cambia anche il formato di `config.yml`. HABApp 26 rifiuta quello scritto dal vecchio
 HABApp, che la 25.12 convertiva da sola in memoria: `client_id` nella sezione `mqtt`
@@ -1918,9 +1925,9 @@ rispondere per qualche secondo: l'IP resta lo stesso.
 
 ```bash
 # sulla board (le centraline preparate con lo script di setup ARFEA lo fanno già in fase 2)
-sudo /opt/docker_store/arfea-controller/script/arfea-network-nm.sh            # subito, con rollback
-sudo /opt/docker_store/arfea-controller/script/arfea-network-nm.sh --boot     # al prossimo riavvio
-sudo /opt/docker_store/arfea-controller/script/arfea-network-nm.sh --rollback # torna a netplan/networkd
+sudo /opt/docker_store/arfea-controller/scripts/arfea-network-nm.sh            # subito, con rollback
+sudo /opt/docker_store/arfea-controller/scripts/arfea-network-nm.sh --boot     # al prossimo riavvio
+sudo /opt/docker_store/arfea-controller/scripts/arfea-network-nm.sh --rollback # torna a netplan/networkd
 ```
 
 Lo script riprende la configurazione in uso (stesso MAC e stesso client-id DHCP,
@@ -1941,9 +1948,9 @@ Un impianto è rimasto 15 giorni fuori dalla VPN con la rete fisica sana. `dhcli
 non ha il difetto, e su queste centraline lo mette lo script:
 
 ```bash
-./script/ripara-dhcp-nm.sh --tutte                    # prova a vuoto: C4 con Ubuntu 20.04 dell'inventario
-./script/ripara-dhcp-nm.sh --tutte --apply            # dhclient e riavvio di NetworkManager
-./script/ripara-dhcp-nm.sh --centralina <alias> --apply
+./scripts/ripara-dhcp-nm.sh --tutte                    # prova a vuoto: C4 con Ubuntu 20.04 dell'inventario
+./scripts/ripara-dhcp-nm.sh --tutte --apply            # dhclient e riavvio di NetworkManager
+./scripts/ripara-dhcp-nm.sh --centralina <alias> --apply
 ```
 
 Scrive `/etc/NetworkManager/conf.d/90-arfea-dhcp.conf` (`dhcp=dhclient` e, come default,
@@ -2050,7 +2057,7 @@ Alcuni impianti non usano zwave-js-ui: la chiavetta è collegata al binding Z-Wa
 OpenHAB (thing `zwave:serial_zstick`). Sono le centraline con OpenHAB 2 nativo, le
 Raspberry 3 ([§4.9](#49-raspberry-pi-col-controller)) e alcuni impianti migrati. Lì
 servono due cose, e le mette dal PC lo stesso script,
-[script/chiavetta-zwave.py](script/chiavetta-zwave.py) (anche dallo Script Hub). Dove c'è
+[scripts/chiavetta-zwave.py](../scripts/chiavetta-zwave.py) (anche dallo Script Hub). Dove c'è
 zwave-js-ui lo script dice «non serve» e non tocca niente.
 
 **1. Il controllo della chiavetta ogni 30 minuti** (Redmine #1231). La chiavetta può
@@ -2075,10 +2082,10 @@ quattro moduli a corrente:
 
 ```bash
 # sul PC, nella cartella del repo
-python3 script/chiavetta-zwave.py stato --tutte                               # sola lettura
-python3 script/chiavetta-zwave.py installa --centralina <centralina>          # prova a vuoto
-python3 script/chiavetta-zwave.py installa --centralina <centralina> --apply  # installa e fa subito un controllo vero
-python3 script/chiavetta-zwave.py togli --centralina <centralina> --apply
+python3 scripts/chiavetta-zwave.py stato --tutte                               # sola lettura
+python3 scripts/chiavetta-zwave.py installa --centralina <centralina>          # prova a vuoto
+python3 scripts/chiavetta-zwave.py installa --centralina <centralina> --apply  # installa e fa subito un controllo vero
+python3 scripts/chiavetta-zwave.py togli --centralina <centralina> --apply
 ```
 
 Nei primi 15-20 minuti dopo un avvio di OpenHAB non si controlla e non si installa: il
@@ -2117,8 +2124,8 @@ già partiti finiscono solo riavviando OpenHAB: lo fa `--riavvia`, e solo dove c
 
 ```bash
 # sul PC, nella cartella del repo
-python3 script/chiavetta-zwave.py heal --tutte                                          # prova a vuoto
-python3 script/chiavetta-zwave.py heal --centralina <centralina> --riavvia --apply
+python3 scripts/chiavetta-zwave.py heal --tutte                                          # prova a vuoto
+python3 scripts/chiavetta-zwave.py heal --centralina <centralina> --riavvia --apply
 ```
 
 La copia dei thing di prima resta in `/var/backups/arfea-chiavetta-zwave/`. Se la chiavetta
@@ -2368,7 +2375,7 @@ fino a quel momento la centralina e' come una senza pacchetto, gli addon si
 installano solo online.
 
 **Backup dal PC, anche senza controller** (Redmine #338):
-[script/backup-centralina.sh](script/backup-centralina.sh) `--centralina <alias>` si
+[scripts/backup-centralina.sh](../scripts/backup-centralina.sh) `--centralina <alias>` si
 collega via ssh e porta l'archivio sul PC, in `~/Scaricati/arfea-backup` (o `--dest`).
 Dallo Script Hub (*Scaricare il backup di una centralina*) a fine esecuzione il browser
 lo scarica da solo, e il link resta nella pagina per 7 giorni. Riconosce da solo la
@@ -2465,11 +2472,11 @@ Dal setup (`install.sh`, Redmine #770):
 Per le centraline installate prima, o per controllare e forzare, dal PC:
 
 ```bash
-./script/ssh-solo-chiave.sh --centralina <nome>                  # prova a vuoto
-./script/ssh-solo-chiave.sh --centralina <nome> --apply
-./script/ssh-solo-chiave.sh --tutte                               # tutto l'inventario, a vuoto
-./script/ssh-solo-chiave.sh --host <alias> --chiedi-sudo --apply  # un server, sudo con password
-./script/ssh-solo-chiave.sh --centralina <nome> --rollback --apply
+./scripts/ssh-solo-chiave.sh --centralina <nome>                  # prova a vuoto
+./scripts/ssh-solo-chiave.sh --centralina <nome> --apply
+./scripts/ssh-solo-chiave.sh --tutte                               # tutto l'inventario, a vuoto
+./scripts/ssh-solo-chiave.sh --host <alias> --chiedi-sudo --apply  # un server, sudo con password
+./scripts/ssh-solo-chiave.sh --centralina <nome> --rollback --apply
 ```
 
 - `--centralina` e `--tutte` prendono IP, utente e chiave dall'inventario di
@@ -2509,9 +2516,9 @@ Raspberry `preparaArfea-raspberry.sh`, a fine fase 2). Per quelle già installat
 dal PC:
 
 ```bash
-./script/sicurezza-centraline.sh aggiornamenti --tutte                    # prova a vuoto
-./script/sicurezza-centraline.sh aggiornamenti --centralina <nome> --apply
-./script/sicurezza-centraline.sh aggiornamenti --centralina <nome> --rollback --apply
+./scripts/sicurezza-centraline.sh aggiornamenti --tutte                    # prova a vuoto
+./scripts/sicurezza-centraline.sh aggiornamenti --centralina <nome> --apply
+./scripts/sicurezza-centraline.sh aggiornamenti --centralina <nome> --rollback --apply
 ```
 
 - **Solo sicurezza:** unattended-upgrades con le sole origini di sicurezza della
@@ -2554,7 +2561,7 @@ La migrazione (`migrate-to-controller.sh`) dal 18/11/2026 fa questo da sola:
 Sugli impianti migrati prima, gli stessi problemi si trovano **senza toccare niente**:
 
 ```bash
-./script/sicurezza-centraline.sh rilievo --tutte
+./scripts/sicurezza-centraline.sh rilievo --tutte
 ```
 
 Per ogni host segnala:
@@ -2604,7 +2611,7 @@ Per ogni host segnala:
 Righe del cron e avanzi di frontail li toglie `pulizia-post-migrazione.sh --nativo`
 (§4.7, «Pulizia, a impianto confermato in esercizio»). Il rilievo stampa il comando: sulla
 centralina, se il controller vi ha già portato una pulizia che lo fa; se no dal PC, per
-esempio `./script/pulizia-post-migrazione.sh --centralina <alias ssh> --nativo` (prova a
+esempio `./scripts/pulizia-post-migrazione.sh --centralina <alias ssh> --nativo` (prova a
 vuoto), poi lo stesso con `--apply`.
 
 Le correzioni si decidono impianto per impianto: in produzione si avvisa, non si
@@ -2614,8 +2621,8 @@ per default.
 #### Password banali di OpenHAB
 
 ```bash
-./script/sicurezza-centraline.sh password-openhab --tutte            # prova a vuoto
-./script/sicurezza-centraline.sh password-openhab --centralina <nome> --apply
+./scripts/sicurezza-centraline.sh password-openhab --tutte            # prova a vuoto
+./scripts/sicurezza-centraline.sh password-openhab --centralina <nome> --apply
 ```
 
 La prova a vuoto dice, per ogni utente di OpenHAB, se la password è banale, nota
@@ -2650,8 +2657,8 @@ OpenHAB.
 #### Cartelle `.deleted`
 
 ```bash
-./script/sicurezza-centraline.sh cestini --tutte                     # prova a vuoto
-./script/sicurezza-centraline.sh cestini --tutte --apply
+./scripts/sicurezza-centraline.sh cestini --tutte                     # prova a vuoto
+./scripts/sicurezza-centraline.sh cestini --tutte --apply
 ```
 
 Una cartella `.deleted` è un vecchio cestino: niente la usa, ma OpenHAB legge
@@ -2665,8 +2672,8 @@ quanto pesa, se ci sono chiavi private, e i cinque file più recenti. Con
 #### Chiavi della VPN
 
 ```bash
-./script/sicurezza-centraline.sh chiavi-vpn --tutte                  # prova a vuoto
-./script/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply
+./scripts/sicurezza-centraline.sh chiavi-vpn --tutte                  # prova a vuoto
+./scripts/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply
 ```
 
 La config del client OpenVPN (`/etc/openvpn/arfea.conf`) ha dentro la chiave privata
@@ -2821,8 +2828,8 @@ si scrivevano regole, cioè si eseguiva codice. ser2net metteva la porta seriale
 raggiungono via SSH/SFTP.
 
 ```bash
-./script/sicurezza-centraline.sh servizi-vecchi --tutte            # prova a vuoto
-./script/sicurezza-centraline.sh servizi-vecchi --tutte --apply
+./scripts/sicurezza-centraline.sh servizi-vecchi --tutte            # prova a vuoto
+./scripts/sicurezza-centraline.sh servizi-vecchi --tutte --apply
 ```
 
 La prova a vuoto dice cosa c'è, se è acceso e **chi è collegato adesso**. Con
@@ -2843,9 +2850,9 @@ non si possono aggiornare: Raspbian 9 o Ubuntu 18.04, armv7, 1 GB. La sicurezza
 si fa chiudendo, col pacchetto `oh2`:
 
 ```bash
-./script/sicurezza-centraline.sh oh2 --tutte                        # prova a vuoto
-./script/sicurezza-centraline.sh oh2 --centralina <nome> --apply    # una centralina
-./script/sicurezza-centraline.sh oh2 --centralina <nome> --parte log4j --apply
+./scripts/sicurezza-centraline.sh oh2 --tutte                        # prova a vuoto
+./scripts/sicurezza-centraline.sh oh2 --centralina <nome> --apply    # una centralina
+./scripts/sicurezza-centraline.sh oh2 --centralina <nome> --parte log4j --apply
 ```
 
 Il pacchetto fa tre cose, con **un solo riavvio** di OpenHAB (qualche minuto fermo
@@ -2897,7 +2904,7 @@ senza la conferma del PC, dopo 5 minuti si toglie da solo.
    Cosa cambia: `http://<ip>` e `https://<ip>` (il sito di openHABian) e
    `https://<ip>:8443` dalla LAN non vanno più. Le richieste rifiutate finiscono
    in `/var/log/arfea-openhab-proxy-negati.log`. Per rimettere com'era una
-   centralina: `./script/sicurezza-centraline.sh oh2 --centralina <nome> --parte
+   centralina: `./scripts/sicurezza-centraline.sh oh2 --centralina <nome> --parte
    nginx --togli --apply` (un riavvio di OpenHAB).
 3. **Firewall** (#808). Dalla LAN si chiudono porte precise: Samba (139, 445) e
    ser2net (1470) se tornassero, language server di OpenHAB (5007), OpenHAB in
@@ -2916,8 +2923,8 @@ Quando si riavvia il compose di openHAB Cloud sul server, le centraline con
 OpenHAB 2.x non si ricollegano da sole (Redmine #1076). Dal PC, con la VPN attiva:
 
 ```bash
-./script/ricollega-cloud-oh2.sh            # toglie e rimette il servizio cloud
-./script/ricollega-cloud-oh2.sh --reboot   # riavvia OpenHAB (openhab2) via SSH
+./scripts/ricollega-cloud-oh2.sh            # toglie e rimette il servizio cloud
+./scripts/ricollega-cloud-oh2.sh --reboot   # riavvia OpenHAB (openhab2) via SSH
 ```
 
 Lo script parte subito su tutte le OpenHAB 2.x che trova nella VPN: **non c'è la
@@ -2984,8 +2991,8 @@ accettano SSH solo con la chiave, e le chiavi stanno sul PC.
   `journalctl --list-boots` senza spegnimento nel log. Da un controller ≥ 1.8.16 ci
   pensa il guardiano entro 10 minuti; altrimenti, dal PC:
   ```bash
-  ./script/ripara-controller.sh --centralina <alias>            # diagnosi, non tocca nulla
-  ./script/ripara-controller.sh --centralina <alias> --apply    # ripristino
+  ./scripts/ripara-controller.sh --centralina <alias>            # diagnosi, non tocca nulla
+  ./scripts/ripara-controller.sh --centralina <alias> --apply    # ripristino
   # centralina senza linea: --tarball ota/arfea-controller.tar.xz (con il .minisig accanto)
   # sulla centralina, senza PC: sudo bash ripara-controller.sh --qui [--apply]
   ```
@@ -3122,7 +3129,7 @@ all'hardware:
    Rimedio: mappare per by-id ([§3](#device-seriali-importante)); dal controller 1.8.8
    la Web UI lo segnala da sola.
    Su una ODROID-C4 con Armbian, `/dev/ttyAML1` che manca dopo un aggiornamento del
-   kernel è l'overlay perso: `script/ripara-ttyaml1.sh` ([§3](#device-seriali-importante)).
+   kernel è l'overlay perso: `scripts/ripara-ttyaml1.sh` ([§3](#device-seriali-importante)).
 1. **Device mappato nel container?**
    ```bash
    docker exec openhab ls -l /dev/ttyUSB0     # deve esistere DENTRO il container
@@ -3207,7 +3214,7 @@ all'hardware:
 ├── docker-compose.yml     # SOLO il controller
 ├── Dockerfile             # Python 3.11-slim + dbus, curl, iproute2
 ├── requirements.txt       # FastAPI, uvicorn, docker, pyyaml, httpx, pydantic
-├── MANUALE.md             # questo manuale (deployato con il tarball)
+├── docs/MANUALE.md        # questo manuale (deployato con il tarball)
 ├── config/
 │   └── arfea.yml          # config principale (persistente, non toccata dall'OTA)
 ├── .arfea.yml.bak         # backup off-config (auto-restore, controller ≥1.4.0)
@@ -3216,10 +3223,12 @@ all'hardware:
 ├── .update-prev/          # le cartelle della versione prima dell'ultimo OTA (1.8.16)
 ├── .guard-events          # cosa ha fatto il guardiano, finisce in /api/system/repairs
 ├── MANIFEST.sha256        # sha256 di ogni file del tarball (1.8.16)
-├── script/arfea-controller-guard.sh  # guardiano: il controller lo installa in
+├── scripts/update.sh      # aggiornamento del controller a mano (1.9.15)
+├── scripts/arfea-controller-guard.sh  # guardiano: il controller lo installa in
 │                                     # /usr/local/sbin con un timer ogni 5 minuti
-├── script/pulizia-post-migrazione.sh # pulizia del disco: il controller la lancia
+├── scripts/pulizia-post-migrazione.sh # pulizia del disco: il controller la lancia
 │                                     # sull'host a fine aggiornamento di versione
+├── script/                # copia di scripts/, col nome che aveva fino alla 1.9.14
 ├── backups/               # archivi backup tar.gz
 ├── migrations/            # script di migrazione per versione
 └── app/
@@ -3232,21 +3241,24 @@ all'hardware:
     └── static/index.html  # web UI
 ```
 
-**File nel repo:**
+> **Fino al controller 1.9.14** la cartella si chiama `script/` e `scripts/` non c'è: su
+> quelle centraline nei comandi di questo manuale si scrive `script/`. Dalla **1.9.15** ci
+> sono tutte e due (Redmine #1330). Nel repo la cartella è `scripts/`, e `script` è un link.
+
+**File nel repo:** documentazione in `docs/`, script in `scripts/`.
 
 | File | Ruolo |
 |---|---|
-| [script/install.sh](script/install.sh) | Installer autonomo del controller (host già preparato) |
-| [script/migrate-to-controller.sh](script/migrate-to-controller.sh) | Migra una centralina esistente (docker-compose o OpenHAB nativo) → controller |
-| [script/build-update-tarball.sh](script/build-update-tarball.sh) | Genera `arfea-controller.tar.xz` (con `MANIFEST.sha256`) e la sua firma `.minisig` |
-| [script/ota-firma.sh](script/ota-firma.sh) | Funzioni di firma e verifica minisign, incluse dagli script di build e da `publish-ota.sh` |
-| [script/ripara-controller.sh](script/ripara-controller.sh) | Diagnosi e ripristino del controller su una centralina, dal PC |
-| [script/chiavetta-zwave.py](script/chiavetta-zwave.py) | Controllo della chiavetta Z-Wave e heal notturno, sugli impianti col binding di OpenHAB, dal PC (§6.12) |
-| [script/arfea-controller-guard.sh](script/arfea-controller-guard.sh) | Guardiano del controller sull'host (rebuild del self-update, controllo ogni 5 minuti) |
-| [ota/releases.json](ota/releases.json) | Template manifest versioni certificate |
-| [migrations/README.md](migrations/README.md) | Contratto script di migrazione |
-| [arfea-controller/config/arfea.yml](arfea-controller/config/arfea.yml) | Config centrale (protetta dall'OTA) |
-| [arfea-controller/app/release_manager.py](arfea-controller/app/release_manager.py) | Logica check/apply versioni |
-| [CLAUDE.md](CLAUDE.md) | Istruzioni per l'assistente AI (struttura repo) |
-</content>
-</invoke>
+| [scripts/update.sh](../scripts/update.sh) | Aggiorna il controller, sulla centralina (§4.2) |
+| [scripts/install.sh](../scripts/install.sh) | Installer autonomo del controller (host già preparato) |
+| [scripts/migrate-to-controller.sh](../scripts/migrate-to-controller.sh) | Migra una centralina esistente (docker-compose o OpenHAB nativo) → controller |
+| [scripts/build-update-tarball.sh](../scripts/build-update-tarball.sh) | Genera `arfea-controller.tar.xz` (con `MANIFEST.sha256`) e la sua firma `.minisig` |
+| [scripts/ota-firma.sh](../scripts/ota-firma.sh) | Funzioni di firma e verifica minisign, incluse dagli script di build e da `publish-ota.sh` |
+| [scripts/ripara-controller.sh](../scripts/ripara-controller.sh) | Diagnosi e ripristino del controller su una centralina, dal PC |
+| [scripts/chiavetta-zwave.py](../scripts/chiavetta-zwave.py) | Controllo della chiavetta Z-Wave e heal notturno, sugli impianti col binding di OpenHAB, dal PC (§6.12) |
+| [scripts/arfea-controller-guard.sh](../scripts/arfea-controller-guard.sh) | Guardiano del controller sull'host (rebuild del self-update, controllo ogni 5 minuti) |
+| [ota/releases.json](../ota/releases.json) | Template manifest versioni certificate |
+| [migrations/README.md](../migrations/README.md) | Contratto script di migrazione |
+| [arfea-controller/config/arfea.yml](../arfea-controller/config/arfea.yml) | Config centrale (protetta dall'OTA) |
+| [arfea-controller/app/release_manager.py](../arfea-controller/app/release_manager.py) | Logica check/apply versioni |
+| [CLAUDE.md](../CLAUDE.md) | Istruzioni per l'assistente AI (struttura repo) |

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Controllo della chiavetta Z-Wave e heal notturno, dal PC, per la flotta (Redmine #1231, #1234).
 
-  python3 script/chiavetta-zwave.py stato    <bersagli>
-  python3 script/chiavetta-zwave.py installa <bersagli> [--rifai] [--apply]
-  python3 script/chiavetta-zwave.py togli    <bersagli> [--apply]
-  python3 script/chiavetta-zwave.py heal     <bersagli> [--riavvia] [--apply]
+  python3 scripts/chiavetta-zwave.py stato    <bersagli>
+  python3 scripts/chiavetta-zwave.py installa <bersagli> [--rifai] [--apply]
+  python3 scripts/chiavetta-zwave.py togli    <bersagli> [--apply]
+  python3 scripts/chiavetta-zwave.py heal     <bersagli> [--riavvia] [--apply]
 
 bersagli: --centralina <nome> (anche più volte), --tutte (inventario di arfea-manager),
 --host <alias di ~/.ssh/config> (anche più volte).
@@ -24,7 +24,7 @@ heal      spegne l'heal notturno del binding (heal_time=-1). L'heal ritenta per 
           finiscono solo riavviando OpenHAB: lo fa --riavvia, e solo dove ce ne sono.
 
 Senza --apply è sempre una prova a vuoto. I file che vanno sulla centralina stanno in
-script/chiavetta-zwave/: host.py fa il lavoro sul posto e non resta sulla centralina.
+scripts/chiavetta-zwave/: host.py fa il lavoro sul posto e non resta sulla centralina.
 
 Altre opzioni: --inventario FILE, --ssh-config FILE (per le prove), --insieme N (centraline alla
 volta, default 12).

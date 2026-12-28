@@ -8,7 +8,7 @@ motori danno le stesse firme se il motore non cambia niente.
   python3 -I firme.py base.log altro.log              # solo nella base / solo nell'altro
   python3 -I firme.py --solo-nuove base.log altro.log # solo quelle che la base non ha
 
-Lo usa script/prova-habapp.sh.
+Lo usa scripts/prova-habapp.sh.
 """
 import re
 import sys

@@ -9,7 +9,8 @@
 #     Dockerfile
 #     docker-compose.yml
 #     requirements.txt
-#     MANUALE.md
+#     docs/MANUALE.md
+#     MANUALE.md              # rimando a docs/ (i controller installati ne hanno uno vecchio)
 #     config/                 # arfea.yml template (solo prima installazione)
 #     skeleton-openhab/       # File OpenHAB
 #       conf/                   # items, regole JS, sitemap classica,
@@ -23,10 +24,12 @@
 #                             # lib/, rules/): il controller ne deploya le sole
 #                             # funzioni scelte quando si abilita HABApp
 #     migrations/             # Script di migrazione versione (release certificate)
-#     script/                 # Script utili (fallback manuali)
+#     scripts/                # Script utili (fallback manuali)
+#       update.sh                 # aggiornamento del controller a mano
 #       import-ui-components.sh
 #       arfea-controller-guard.sh # guardiano sull'host (lo installa il controller)
 #       pulizia-post-migrazione.sh # pulizia del disco a fine aggiornamento di versione
+#     script/                 # copia di scripts/, per i controller fino alla 1.9.14
 #     MANIFEST.sha256         # sha256 di ogni file (config/ esclusa)
 #
 # Accanto al tarball scrive la firma arfea-controller.tar.xz.minisig (Redmine
@@ -36,15 +39,15 @@
 # per le prove); ARFEA_OTA_SENZA_FIRMA=1 costruisce senza firmare (non pubblicabile).
 #
 # Uso:
-#   ./script/build-update-tarball.sh
-#   ./script/build-update-tarball.sh /percorso/output/
+#   ./scripts/build-update-tarball.sh
+#   ./scripts/build-update-tarball.sh /percorso/output/
 ###############################################################################
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-# shellcheck source=script/ota-firma.sh
+# shellcheck source=scripts/ota-firma.sh
 source "$SCRIPT_DIR/ota-firma.sh"
 KEYS_DIR="$REPO_DIR/arfea-controller/app/keys"
 ota_keys_check "$KEYS_DIR" || exit 1
@@ -66,7 +69,11 @@ mkdir -p "$STAGING"
 cp "$REPO_DIR/arfea-controller/Dockerfile" "$STAGING/"
 cp "$REPO_DIR/arfea-controller/docker-compose.yml" "$STAGING/"
 cp "$REPO_DIR/arfea-controller/requirements.txt" "$STAGING/"
-cp "$REPO_DIR/MANUALE.md" "$STAGING/"
+mkdir -p "$STAGING/docs"
+cp "$REPO_DIR/docs/MANUALE.md" "$STAGING/docs/"
+# Il self-update sostituisce i file ma non toglie quelli spariti: senza questo, sulla
+# centralina resterebbe per sempre il manuale della versione vecchia.
+echo "Il manuale è in docs/MANUALE.md" > "$STAGING/MANUALE.md"
 cp -r "$REPO_DIR/arfea-controller/app" "$STAGING/app"
 # config/ serve solo per la prima installazione (install.sh).
 # Il self-update del controller salta volutamente config/ per non sovrascrivere
@@ -95,7 +102,7 @@ fi
 # openhab/conf/habapp SOLO le funzioni scelte (habapp_manager.py). Cosi'
 # abilitare HABApp non richiede rete e la versione dei sorgenti e' sempre quella
 # del controller in esecuzione. Il sottoinsieme e' definito in habapp-subset.sh.
-# shellcheck source=script/habapp-subset.sh
+# shellcheck source=scripts/habapp-subset.sh
 source "$SCRIPT_DIR/habapp-subset.sh"
 HABAPP_SRC="$REPO_DIR/$HABAPP_SRC_REL"
 if [[ -d "$HABAPP_SRC" ]]; then
@@ -127,18 +134,24 @@ if [[ -d "$REPO_DIR/migrations" ]]; then
 fi
 
 # ── Script utili (fallback manuali, migrazione, ecc.) ──
-mkdir -p "$STAGING/script"
-cp "$REPO_DIR/script/import-ui-components.sh" "$STAGING/script/"
-cp "$REPO_DIR/script/migrate-to-controller.sh" "$STAGING/script/"
+mkdir -p "$STAGING/scripts"
+cp "$REPO_DIR/scripts/import-ui-components.sh" "$STAGING/scripts/"
+cp "$REPO_DIR/scripts/migrate-to-controller.sh" "$STAGING/scripts/"
 # Passaggio della rete a NetworkManager (gestione LAN/wifi/AP dalla Web UI):
 # sugli impianti gia' installati arriva con l'OTA e si lancia a mano.
-cp "$REPO_DIR/script/arfea-network-nm.sh" "$STAGING/script/"
+cp "$REPO_DIR/scripts/arfea-network-nm.sh" "$STAGING/scripts/"
 # Guardiano sull'host (Redmine #355): il controller lo installa in
 # /usr/local/sbin con un timer, e lo usa per il rebuild del self-update.
-cp "$REPO_DIR/script/arfea-controller-guard.sh" "$STAGING/script/"
+cp "$REPO_DIR/scripts/arfea-controller-guard.sh" "$STAGING/scripts/"
 # Pulizia del disco: il controller la lancia sull'host a fine aggiornamento di
 # versione (--dopo-aggiornamento, Redmine #542).
-cp "$REPO_DIR/script/pulizia-post-migrazione.sh" "$STAGING/script/"
+cp "$REPO_DIR/scripts/pulizia-post-migrazione.sh" "$STAGING/scripts/"
+# Aggiornamento del controller a mano, col nome che ha in ogni progetto (Redmine #1330).
+cp "$REPO_DIR/scripts/update.sh" "$STAGING/scripts/"
+# Il posto di prima: fino alla 1.9.14 il controller, e chi lavora sulla centralina,
+# cercano questi file in script/ (Redmine #1330). Si toglie quando la flotta e' tutta
+# dalla 1.9.15 in su. Copie e non un link: l'installazione del controller salta i link.
+cp -r "$STAGING/scripts" "$STAGING/script"
 
 # ── Pulizia file non necessari ──
 find "$STAGING" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true

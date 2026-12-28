@@ -9,7 +9,7 @@
 #
 # Dal PC (o dallo Script Hub), su piu' centraline: lo script si manda da solo via
 # ssh a ognuna, con le stesse opzioni; una centralina che non risponde non ferma le altre.
-#   ./script/pulizia-post-migrazione.sh --centralina <alias> --centralina <alias> [--apply] [...]
+#   ./scripts/pulizia-post-migrazione.sh --centralina <alias> --centralina <alias> [--apply] [...]
 #
 # A fine aggiornamento di versione lo lancia il controller (dal 1.8.27, Redmine #542),
 # nell'unita' transitoria arfea-pulizia (journalctl -u arfea-pulizia):

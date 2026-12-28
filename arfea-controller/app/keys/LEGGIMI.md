@@ -2,7 +2,7 @@
 
 Qui stanno SOLO chiavi pubbliche. Le private non entrano mai nel repo: stanno sul
 PC di chi pubblica (`~/.arfea/`) e, quelle di riserva e di emergenza, offline.
-Dettagli e procedure in `SICUREZZA.md` alla radice del repo.
+Dettagli e procedure in `docs/SICUREZZA.md`, nella repo.
 
 | File | Formato | A cosa serve |
 |---|---|---|

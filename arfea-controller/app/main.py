@@ -745,7 +745,12 @@ logger = logging.getLogger(__name__)
 #          HABApp 26.12.1 (#1327). Il backup con la pausa dei servizi (#1185, scritto
 #          sopra nella 1.9.13) arriva agli impianti solo ora: il pacchetto 1.9.13
 #          pubblicato era stato costruito prima di quella modifica.
-VERSION = "1.9.14"
+#   1.9.15 Sulla centralina gli script stanno in scripts/, come in ogni altro
+#          progetto (guardiano, rete a NetworkManager, pulizia del disco), e il
+#          manuale in docs/. In script/ resta una copia per chi usa ancora il
+#          nome vecchio. NEW scripts/update.sh: chiede al controller di
+#          aggiornarsi e aspetta la fine (#1330).
+VERSION = "1.9.15"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -1506,7 +1511,7 @@ def ttyaml1_status():
     """Seriale ttyAML1 delle ODROID-C4 con Armbian (Redmine #539, seguito di
     #397): applies, state, level ("", "warn", "err"), message, device,
     used_by, overlay, pending_kernel. Solo lettura: la correzione e'
-    script/ripara-ttyaml1.sh, lanciato dal PC."""
+    scripts/ripara-ttyaml1.sh, lanciato dal PC."""
     return ttyaml1.check(config_manager)
 
 
@@ -2648,14 +2653,14 @@ def _repair_install() -> None:
         if ver != VERSION:
             _UPDATE_TARBALL.unlink(missing_ok=True)
             heal.record(config_manager, "controller", f"{what}: il tarball pubblicato e' la {ver or '?'}, "
-                        f"non la {VERSION}, quindi non li reinstallo: serve script/ripara-controller.sh")
+                        f"non la {VERSION}, quindi non li reinstallo: serve scripts/ripara-controller.sh")
             return
         try:
             _verify_controller_tarball(update_url, ver)
         except ota_signature.SignatureError as exc:
             _UPDATE_TARBALL.unlink(missing_ok=True)
             heal.record(config_manager, "controller", f"{what}: tarball della {VERSION} rifiutato ({exc}), "
-                        "non li reinstallo: serve script/ripara-controller.sh")
+                        "non li reinstallo: serve scripts/ripara-controller.sh")
             return
         new_hash = _compute_file_hash(_UPDATE_TARBALL)
         _extract_and_install(_UPDATE_TARBALL, dest)

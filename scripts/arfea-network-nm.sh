@@ -8,9 +8,9 @@
 # point: questo script fa il passaggio, una volta sola per centralina.
 #
 # USO:
-#   sudo ./script/arfea-network-nm.sh              # applica SUBITO, con rollback automatico
-#   sudo ./script/arfea-network-nm.sh --boot       # prepara, diventa attivo al prossimo riavvio
-#   sudo ./script/arfea-network-nm.sh --rollback   # torna a netplan/systemd-networkd
+#   sudo ./scripts/arfea-network-nm.sh              # applica SUBITO, con rollback automatico
+#   sudo ./scripts/arfea-network-nm.sh --boot       # prepara, diventa attivo al prossimo riavvio
+#   sudo ./scripts/arfea-network-nm.sh --rollback   # torna a netplan/systemd-networkd
 #
 # Cosa fa:
 #   1. installa network-manager, dnsmasq-base (DHCP dell'AP) e iw

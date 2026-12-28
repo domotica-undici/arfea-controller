@@ -18,8 +18,8 @@
 # L'entry radice e' <ver>/ cosi' si estrae direttamente in arfea-controller/habapp/.
 #
 # Uso:
-#   ./script/build-habapp-tarball.sh                 # output in ota/
-#   ./script/build-habapp-tarball.sh /percorso/out/  # output altrove
+#   ./scripts/build-habapp-tarball.sh                 # output in ota/
+#   ./scripts/build-habapp-tarball.sh /percorso/out/  # output altrove
 #
 # Al termine stampa lo SHA256 da incollare nel blocco habapp_code di releases.json.
 ###############################################################################
@@ -30,14 +30,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # Firma accanto al tarball, habapp-<ver>.tar.xz.minisig (Redmine #772): stesse
 # regole di build-update-tarball.sh (ARFEA_OTA_KEY, ARFEA_OTA_PROVA).
-# shellcheck source=script/ota-firma.sh
+# shellcheck source=scripts/ota-firma.sh
 source "$SCRIPT_DIR/ota-firma.sh"
 KEYS_DIR="$REPO_DIR/arfea-controller/app/keys"
 ota_keys_check "$KEYS_DIR" || exit 1
 ota_need_minisign || exit 1
 [[ -f "$OTA_KEY" ]] || { echo "ERRORE: chiave privata $OTA_KEY non trovata (ARFEA_OTA_KEY)" >&2; exit 1; }
 
-# shellcheck source=script/habapp-subset.sh
+# shellcheck source=scripts/habapp-subset.sh
 source "$SCRIPT_DIR/habapp-subset.sh"
 
 OUTPUT_DIR="${1:-$REPO_DIR/ota}"

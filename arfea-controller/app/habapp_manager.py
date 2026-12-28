@@ -60,7 +60,7 @@ _TOKEN_PLACEHOLDER = "__ARFEA_OH_TOKEN__"
 # NB: per la termoregolazione la chiave ("thermo", che deve combaciare con
 # HABApp.parameters.DictParameter('thermo') -> params/thermo.yml) NON coincide col nome
 # della cartella delle regole ("thermostats").
-# Deve restare allineato a script/habapp-subset.sh, che decide cosa spedire.
+# Deve restare allineato a scripts/habapp-subset.sh, che decide cosa spedire.
 _FUNCTIONS: dict[str, dict] = {
     "thermo": {
         "label": "Termoregolazione",
@@ -92,7 +92,7 @@ _BASE_LIBS = ["system"]
 # carichi e irrigazione prendono con get_rule('Tools'): senza, get_rule solleva
 # KeyError e la funzione muore al primo termostato/carico/zona, lasciando
 # l'impianto con i soli item globali. Deve restare allineato a HABAPP_RULE_FILES
-# in script/habapp-subset.sh, che decide cosa entra nei tarball.
+# in scripts/habapp-subset.sh, che decide cosa entra nei tarball.
 _BASE_RULE_FILES = ["aasystem/tools.py"]
 # Regole lasciate sugli impianti dai controller precedenti (e dalle installazioni
 # HABApp native) il cui lavoro oggi lo fa altro: file sotto rules/ -> file sotto

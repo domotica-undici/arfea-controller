@@ -2,7 +2,7 @@
 ###############################################################################
 # Diagnosi e ripristino del controller ARFEA su una centralina (Redmine #354, #355).
 #
-#   ./script/ripara-controller.sh --centralina <alias> [--apply] [--tarball FILE] [--forza] [--senza-firma]
+#   ./scripts/ripara-controller.sh --centralina <alias> [--apply] [--tarball FILE] [--forza] [--senza-firma]
 #   sudo bash ripara-controller.sh --qui [--apply] [--tarball FILE] [--forza] [--senza-firma]
 #
 # Serve quando il controller non c'e' piu' o non parte dopo un aggiornamento, in
@@ -291,9 +291,11 @@ log "== file installati (i vecchi in $P), sync fatto"
 systemctl reset-failed arfea-ripristino 2>/dev/null
 log "== rebuild dell'immagine (unita' arfea-ripristino; log: journalctl -t arfea-update -t arfea-guard)"
 since=$(date '+%Y-%m-%d %H:%M:%S')
-if [[ -s "$D/script/arfea-controller-guard.sh" ]] && grep -q 'arfea-controller-guard: fine' "$D/script/arfea-controller-guard.sh"; then
+guard=$D/scripts/arfea-controller-guard.sh
+[[ -s "$guard" ]] || guard=$D/script/arfea-controller-guard.sh   # tarball fino alla 1.9.14
+if [[ -s "$guard" ]] && grep -q 'arfea-controller-guard: fine' "$guard"; then
   systemd-run --wait --collect --quiet --unit=arfea-ripristino --setenv=ARFEA_DIR="$D" \
-    /bin/bash "$D/script/arfea-controller-guard.sh" rebuild
+    /bin/bash "$guard" rebuild
 else
   systemd-run --wait --collect --quiet --unit=arfea-ripristino -p WorkingDirectory="$D" /bin/bash -c \
     'sync; docker compose up -d --build --force-recreate 2>&1 | logger -t arfea-update; rc=${PIPESTATUS[0]}; sync; exit $rc'

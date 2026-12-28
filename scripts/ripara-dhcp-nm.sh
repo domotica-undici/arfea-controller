@@ -3,8 +3,8 @@
 # DHCP di NetworkManager 1.22 (Ubuntu 20.04) sulle ODROID-C4: dhclient al posto
 # del client interno (Redmine #537).
 #
-#   ./script/ripara-dhcp-nm.sh --centralina <alias> [--centralina <alias> ...] [--apply]
-#   ./script/ripara-dhcp-nm.sh --tutte [--inventario FILE] [--apply]
+#   ./scripts/ripara-dhcp-nm.sh --centralina <alias> [--centralina <alias> ...] [--apply]
+#   ./scripts/ripara-dhcp-nm.sh --tutte [--inventario FILE] [--apply]
 #   sudo bash ripara-dhcp-nm.sh --qui [--apply]
 #
 # Il client DHCP interno di NetworkManager 1.22 (n-dhcp4), se un rinnovo trova

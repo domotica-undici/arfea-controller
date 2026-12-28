@@ -4,9 +4,9 @@
 #
 # Sorgente di verita': habapp/26.10.4/habapp/ nella repo privata. Da li' i
 # sorgenti vengono presi COSI' COME SONO da:
-#   - script/build-update-tarball.sh -> dentro arfea-controller.tar.xz (OTA),
+#   - scripts/build-update-tarball.sh -> dentro arfea-controller.tar.xz (OTA),
 #     da cui il controller deploya le sole funzioni scelte sull'impianto;
-#   - script/export-public.sh        -> nella repo pubblica.
+#   - scripts/export-public.sh        -> nella repo pubblica.
 # Nessuna copia intermedia: si modifica la repo e i due canali seguono.
 #
 # Cosa NON e' distribuibile e perche':

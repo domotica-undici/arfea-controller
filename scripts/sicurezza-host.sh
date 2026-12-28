@@ -124,7 +124,7 @@ testo_conf() {
   echo "// ARFEA (Redmine #776): aggiornamenti automatici SOLO di sicurezza."
   echo "// Scritto da sicurezza-host.sh: non modificare a mano, si toglie con"
   echo "// sicurezza-centraline.sh aggiornamenti --rollback. Il perche' delle"
-  echo "// esclusioni e' nell'intestazione di script/sicurezza-host.sh."
+  echo "// esclusioni e' nell'intestazione di scripts/sicurezza-host.sh."
   echo '#clear Unattended-Upgrade::Allowed-Origins;'
   echo '#clear Unattended-Upgrade::Origins-Pattern;'
   echo 'Unattended-Upgrade::Origins-Pattern {'
@@ -369,11 +369,12 @@ frontail_avanzi() {
 # Il comando che toglie righe del cron e avanzi di frontail: sulla centralina, se il
 # controller vi ha gia' portato una pulizia che lo fa; se no dal PC
 cmd_pulizia() {
-  local s=$DATA/arfea-controller/script/pulizia-post-migrazione.sh
+  local s=$DATA/arfea-controller/scripts/pulizia-post-migrazione.sh
+  [[ -f "$s" ]] || s=$DATA/arfea-controller/script/pulizia-post-migrazione.sh   # controller fino alla 1.9.14
   if grep -qs 'Redmine #846' "$s"; then
     echo "sudo bash $s --nativo (prova a vuoto), poi sudo bash $s --apply --nativo"
   else
-    echo "dal PC ./script/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --nativo (prova a vuoto), poi ./script/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --apply --nativo"
+    echo "dal PC ./scripts/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --nativo (prova a vuoto), poi ./scripts/pulizia-post-migrazione.sh --centralina <alias ssh della centralina> --apply --nativo"
   fi
 }
 rilievo() {
@@ -504,7 +505,7 @@ rilievo() {
   # Chiavi della VPN leggibili da chi non e' root (Redmine #1239)
   local kv; kv=$(chiavi_vpn_py breve 2>/dev/null)
   if [[ -n $kv ]]; then
-    log "PROBLEMA: chiavi della VPN leggibili da altri utenti: $kv. Si chiudono dal PC con: ./script/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply"
+    log "PROBLEMA: chiavi della VPN leggibili da altri utenti: $kv. Si chiudono dal PC con: ./scripts/sicurezza-centraline.sh chiavi-vpn --centralina <nome> --apply"
     prob+=("chiavi della VPN leggibili da tutti")
   fi
 

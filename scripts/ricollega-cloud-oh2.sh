@@ -3,8 +3,8 @@
 # Ricollega a openHAB Cloud le centraline con OpenHAB 2.x, dal PC (Redmine #1076).
 # Si lancia dopo un riavvio del compose sul server: le 2.x non si ricollegano da sole.
 #
-#   ./script/ricollega-cloud-oh2.sh            reinstalla il servizio cloud
-#   ./script/ricollega-cloud-oh2.sh --reboot   riavvia OpenHAB (openhab2) via SSH
+#   ./scripts/ricollega-cloud-oh2.sh            reinstalla il servizio cloud
+#   ./scripts/ricollega-cloud-oh2.sh --reboot   riavvia OpenHAB (openhab2) via SSH
 #
 # Parte subito, senza prova a vuoto, su tutte le 2.x che rispondono nella VPN.
 # Le 2.x sono installate sul sistema, non in docker. Utente e chiave SSH si

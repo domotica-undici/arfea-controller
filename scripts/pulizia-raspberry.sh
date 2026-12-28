@@ -11,7 +11,7 @@
 #
 # Dal PC (o dallo Script Hub), su piu' Raspberry: lo script si manda da solo via
 # ssh a ognuna, con le stesse opzioni; una che non risponde non ferma le altre.
-#   ./script/pulizia-raspberry.sh --centralina <alias> --centralina <alias> [--apply] [--tieni-desktop]
+#   ./scripts/pulizia-raspberry.sh --centralina <alias> --centralina <alias> [--apply] [--tieni-desktop]
 #
 # Toglie:
 #   - il desktop (LXDE/PIXEL, lightdm, Xorg, Chromium, le applicazioni dell'immagine

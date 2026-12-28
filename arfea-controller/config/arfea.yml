@@ -89,7 +89,7 @@ habapp: {}
 # un access point: ci si collega e si apre http://<address>:8888 per configurare
 # una rete nuova. Si spegne da solo quando la rete torna (riprova ogni
 # retry_seconds, ma mai con qualcuno collegato). Configurabile dalla Web UI.
-# Richiede NetworkManager sull'host: script/arfea-network-nm.sh.
+# Richiede NetworkManager sull'host: scripts/arfea-network-nm.sh.
 access_point:
   enabled: true
   ssid: ""                     # vuoto = ARFEA-<ultime 4 cifre del MAC wifi>

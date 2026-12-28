@@ -41,7 +41,7 @@ _LOG_FILE = re.compile(r"\.log(\.\d+)?(\.gz)?$", re.IGNORECASE)
 
 # Pulizia del disco a fine aggiornamento (Redmine #542): lo script arriva col
 # tarball del controller e gira sull'host, in un'unita' systemd transitoria.
-CLEANUP_SCRIPT_REL = "arfea-controller/script/pulizia-post-migrazione.sh"   # sotto data_path
+CLEANUP_SCRIPT_REL = "arfea-controller/scripts/pulizia-post-migrazione.sh"   # sotto data_path
 CLEANUP_UNIT = "arfea-pulizia"
 # Attesa di OpenHAB prima di coniare il token di HABApp, dopo che il recreate
 # ha gia' aspettato la salute fino a 10 minuti: una versione nuova aggiorna

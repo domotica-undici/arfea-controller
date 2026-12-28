@@ -133,11 +133,11 @@ rollback() {
   local why=$1 prev cur
   prev=$(image_id "$IMG:prev"); cur=$(container_field '{{.Image}}')
   if [[ -z "$prev" ]]; then
-    event "$why; nessuna immagine precedente ($IMG:prev): serve script/ripara-controller.sh"
+    event "$why; nessuna immagine precedente ($IMG:prev): serve scripts/ripara-controller.sh"
     return 1
   fi
   if [[ "$prev" == "$cur" ]]; then
-    event "$why, ma gira gia' l'immagine precedente: serve script/ripara-controller.sh"
+    event "$why, ma gira gia' l'immagine precedente: serve scripts/ripara-controller.sh"
     return 1
   fi
   # Si torna solo indietro, mai avanti: se anche :prev non parte, al giro dopo
@@ -231,7 +231,7 @@ recreate() {
   if files_ok && space_ok; then
     compose up -d --build && { sync; event "$why e nessuna immagine buona: ricostruito dai file su disco"; return 0; }
   fi
-  event "$why e niente da cui ricrearlo (immagini e file rotti): serve script/ripara-controller.sh"
+  event "$why e niente da cui ricrearlo (immagini e file rotti): serve scripts/ripara-controller.sh"
   return 1
 }
 

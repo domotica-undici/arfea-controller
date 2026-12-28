@@ -5,7 +5,7 @@ esiste come /dev/ttyAML1 solo con l'overlay meson-g12b-odroid-uart-ee-a. Fino
 all'ottobre 2026 il setup lo metteva nella cartella del pacchetto del kernel
 (/boot/dtb/amlogic/overlay/), e il primo apt upgrade col kernel nuovo lo ha
 tolto: al riavvio la seriale non c'era piu' (Redmine #397). La correzione e'
-script/ripara-ttyaml1.sh, che lo sposta in /boot/overlay-user/.
+scripts/ripara-ttyaml1.sh, che lo sposta in /boot/overlay-user/.
 
 Qui si guarda soltanto, con gli stessi casi della prova a vuoto dello script:
 sugli impianti in esercizio il controller avvisa e non tocca /boot (stessa
@@ -21,7 +21,7 @@ from pathlib import Path
 _F = "meson-g12b-odroid-uart-ee-a"      # nome del file .dtbo
 _T = "g12b-odroid-uart-ee-a"            # come compare in overlays=
 
-FIX = ("dal PC: ./script/ripara-ttyaml1.sh --centralina <alias> (prova a vuoto), "
+FIX = ("dal PC: ./scripts/ripara-ttyaml1.sh --centralina <alias> (prova a vuoto), "
        "poi con --apply")
 
 
