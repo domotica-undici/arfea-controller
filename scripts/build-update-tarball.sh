@@ -28,7 +28,7 @@
 #       update.sh                 # aggiornamento del controller a mano
 #       import-ui-components.sh
 #       arfea-controller-guard.sh # guardiano sull'host (lo installa il controller)
-#       pulizia-post-migrazione.sh # pulizia del disco a fine aggiornamento di versione
+#       pulizia-post-migrazione.sh # pulizia del disco a fine aggiornamento
 #     script/                 # copia di scripts/, per i controller fino alla 1.9.14
 #     MANIFEST.sha256         # sha256 di ogni file (config/ esclusa)
 #
@@ -144,7 +144,7 @@ cp "$REPO_DIR/scripts/arfea-network-nm.sh" "$STAGING/scripts/"
 # /usr/local/sbin con un timer, e lo usa per il rebuild del self-update.
 cp "$REPO_DIR/scripts/arfea-controller-guard.sh" "$STAGING/scripts/"
 # Pulizia del disco: il controller la lancia sull'host a fine aggiornamento di
-# versione (--dopo-aggiornamento, Redmine #542).
+# versione (--dopo-aggiornamento, Redmine #542) e a fine aggiornamento suo (#1363).
 cp "$REPO_DIR/scripts/pulizia-post-migrazione.sh" "$STAGING/scripts/"
 # Aggiornamento del controller a mano, col nome che ha in ogni progetto (Redmine #1330).
 cp "$REPO_DIR/scripts/update.sh" "$STAGING/scripts/"

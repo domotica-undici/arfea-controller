@@ -11,9 +11,11 @@
 # ssh a ognuna, con le stesse opzioni; una centralina che non risponde non ferma le altre.
 #   ./scripts/pulizia-post-migrazione.sh --centralina <alias> --centralina <alias> [--apply] [...]
 #
-# A fine aggiornamento di versione lo lancia il controller (dal 1.8.27, Redmine #542),
-# nell'unita' transitoria arfea-pulizia (journalctl -u arfea-pulizia):
-#   bash pulizia-post-migrazione.sh --apply --dopo-aggiornamento
+# A fine aggiornamento lo lancia il controller, nell'unita' transitoria arfea-pulizia
+# (journalctl -u arfea-pulizia): dopo quello di versione (dal 1.8.27, Redmine #542) e
+# dopo quello del controller stesso (dal 1.9.17, Redmine #1363), che tiene la cache di
+# build ancora valida: con lei la build dell'aggiornamento dopo dura pochi secondi.
+#   bash pulizia-post-migrazione.sh --apply --dopo-aggiornamento [--tieni-cache]
 # Aspetta fino a 30 minuti che OpenHAB sia sano e che non ci siano backup o
 # aggiornamenti in corso, poi fa solo la manutenzione: niente backup pre-migrazione
 # (la strada per tornare indietro dalla migrazione), execpipe e repository NodeSource,
@@ -69,11 +71,12 @@
 ###############################################################################
 set -u
 
-APPLY=false; NATIVO=false; PACCHETTI=false; UNDICI=false; DOPO=false; HOSTS=(); FWD=()
+APPLY=false; NATIVO=false; PACCHETTI=false; UNDICI=false; DOPO=false; TIENI_CACHE=false; HOSTS=(); FWD=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply) APPLY=true; FWD+=(--apply) ;;
     --dopo-aggiornamento) DOPO=true; FWD+=(--dopo-aggiornamento) ;;
+    --tieni-cache) TIENI_CACHE=true; FWD+=(--tieni-cache) ;;
     --nativo) NATIVO=true; FWD+=(--nativo) ;;
     --pacchetti) PACCHETTI=true; FWD+=(--pacchetti) ;;
     --undici-nativo) UNDICI=true; FWD+=(--undici-nativo) ;;
@@ -775,7 +778,12 @@ if ! $DOPO; then
   fi
 fi
 
-# 3. Immagini docker che nessun container usa e che arfea.yml non nomina
+# 3. Immagini docker che nessun container usa e che arfea.yml non nomina. Si guarda di
+#    nuovo che non sia partito un aggiornamento: l'immagine che ha appena scaricato non
+#    e' ancora in arfea.yml ne' in un container, e sembrerebbe da togliere
+if why=$(busy); then
+  echo "immagini e cache di build di docker: restano, $why"
+else
 yml=/opt/docker_store/arfea-controller/config/arfea.yml
 keep=$(grep -E "^[[:space:]]+image:" "$yml" 2>/dev/null | awk '{print $2}' | tr -d "'\"" | sort -u)
 used=$(docker ps -aq </dev/null | xargs -r docker inspect -f '{{.Image}}' | sort -u)
@@ -790,8 +798,14 @@ run docker image prune -f </dev/null >/dev/null 2>&1 || true
 # la cache di build del rebuild del controller (~475 MB): dalla 1.8.16 la toglie il
 # guardiano dopo ogni rebuild, prima restava
 bc=$(docker builder du </dev/null 2>/dev/null | awk '/^Reclaimable:/{print $2}')
-[[ -n "$bc" && "$bc" != 0B ]] && echo "cache di build di docker: $bc"
-run docker builder prune -af </dev/null >/dev/null 2>&1 || true
+if $TIENI_CACHE; then
+  [[ -n "$bc" && "$bc" != 0B ]] && echo "cache di build di docker: $bc, resta quella ancora valida"
+  run docker builder prune -f </dev/null >/dev/null 2>&1 || true
+else
+  [[ -n "$bc" && "$bc" != 0B ]] && echo "cache di build di docker: $bc"
+  run docker builder prune -af </dev/null >/dev/null 2>&1 || true
+fi
+fi
 
 # 4. Kernel non piu' installati (niente /usr/lib/modules/<versione>): sorgenti e
 #    initrd che nessun pacchetto possiede. Il kernel Hardkernel 4.9 ne lascia uno

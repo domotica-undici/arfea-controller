@@ -405,6 +405,14 @@ file vuoti.
   non bastano, l'aggiornamento non parte, i file restano quelli di prima e lo stato
   (`/api/system/update/status`, widget) dice quanti MB mancano: si libera spazio
   (backup locali vecchi, immagini di versioni non più usate) e si riprova.
+- **Pulizia del disco a fine aggiornamento** (dal **1.9.17**, Redmine #1363). Il
+  controller nuovo, al suo primo avvio, lancia sull'host la stessa pulizia che si fa
+  dopo un aggiornamento dei software ([§4.4](#44-aggiornare-le-versioni-software-dallapp-non-tecnico)):
+  aspetta che il guardiano abbia finito, poi toglie copie tar dell'userdata, immagini
+  non usate, cache, kernel vecchi e log ruotati. Tiene la cache di build ancora valida:
+  con l'archivio `overlay2` di Docker non occupa spazio in più (sono gli stessi strati
+  dell'immagine) e la build dell'aggiornamento dopo dura pochi secondi. Non ferma nessun
+  servizio. Cosa ha tolto: `journalctl -u arfea-pulizia --no-pager`.
 - **All'avvio** il controller controlla i suoi file col `MANIFEST.sha256`. Se
   qualcuno è rotto, riscarica il tarball e, se è della versione che gira, lo
   reinstalla (riparazione in `/api/system/repairs`).
@@ -536,7 +544,8 @@ e che non ci siano backup o altri aggiornamenti in corso, poi fa la parte di man
 della pulizia a mano ([§4.7](#47-migrazione-da-centralina-esistente--arfea-controller)):
 copie tar dell'userdata, immagini che nessun container usa e che `arfea.yml` non nomina,
 cache di build, kernel non più installati, cache, cache apt, journal oltre 200 MB (col
-tetto fisso) e log ruotati. Non tocca il backup pre-migrazione (è la strada per tornare
+tetto fisso) e log ruotati. Se intanto è partito un altro aggiornamento, le immagini le
+lascia stare: le toglie la pulizia di quello. Non tocca il backup pre-migrazione (è la strada per tornare
 indietro dalla migrazione), la vecchia execpipe e il repository NodeSource: quelli restano
 alla pulizia a mano, a impianto confermato in esercizio. Il backup fatto dal controller
 prima dell'aggiornamento resta. Cosa ha tolto, e lo spazio prima e dopo:
@@ -610,6 +619,12 @@ firmano con minisign; le centraline rifiutano un file senza firma valida. Serve
 ./scripts/publish-ota.sh                 # prova a vuoto: firme controllate con le chiavi delle centraline
 ./scripts/publish-ota.sh --apply         # firma releases.json se serve, carica file + firme
 ```
+
+**Il pacchetto si costruisce dopo l'ultimo commit** (Redmine #1329). `publish-ota.sh`
+ricostruisce un pacchetto di confronto e si ferma se quello in `ota/` ha file diversi, o
+se nei suoi sorgenti ci sono modifiche non ancora in un commit: elenca i file, e di
+solito basta rilanciare `build-update-tarball.sh`. Prima guardava solo il numero di
+versione, e la 1.9.13 era uscita senza l'ultima correzione.
 
 Gli script si rifiutano se in `arfea-controller/app/keys/` ci sono chiavi di prova
 (`*-PROVA.pub`). Chiavi, rotazione, revoca e cosa fare se una chiave si perde:
@@ -794,7 +809,8 @@ backup del controller e i volumi docker di servizi in uso. Non parte durante un 
 aggiornamento di versione o un aggiornamento del controller. Dal controller 1.8.27 la parte
 di manutenzione (tutto tranne backup pre-migrazione, execpipe e NodeSource) la fa da solo
 il controller a fine aggiornamento di versione, con `--dopo-aggiornamento`
-([§4.4](#44-aggiornare-le-versioni-software-dallapp-non-tecnico)); l'opzione non si combina
+([§4.4](#44-aggiornare-le-versioni-software-dallapp-non-tecnico)), e dalla 1.9.17 anche dopo
+il suo aggiornamento, con in più `--tieni-cache` ([§4.2](#42-aggiornare-il-controller)); l'opzione non si combina
 con `--nativo`, `--pacchetti`, `--undici-nativo`.
 
 Per far posto non si usa `docker system prune -a`: toglie anche i container fermi con le loro
@@ -3373,7 +3389,7 @@ Il servizio sta sull'host: dopo una reinstallazione della centralina va rimesso.
 ├── scripts/arfea-controller-guard.sh  # guardiano: il controller lo installa in
 │                                     # /usr/local/sbin con un timer ogni 5 minuti
 ├── scripts/pulizia-post-migrazione.sh # pulizia del disco: il controller la lancia
-│                                     # sull'host a fine aggiornamento di versione
+│                                     # sull'host a fine aggiornamento, dei software e suo
 ├── script/                # copia di scripts/, col nome che aveva fino alla 1.9.14
 ├── backups/               # archivi backup tar.gz
 ├── migrations/            # script di migrazione per versione

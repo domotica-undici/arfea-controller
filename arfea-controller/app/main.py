@@ -763,7 +763,12 @@ logger = logging.getLogger(__name__)
 #          gia' da access point per altri dispositivi. Il passaggio a NetworkManager
 #          (arfea-network-nm.sh) porta anche il wifi di netplan, e su Ubuntu 24.04
 #          non cancella piu' i profili appena creati (#1352).
-VERSION = "1.9.16"
+#   1.9.17 Pulizia del disco anche a fine aggiornamento del controller: la lancia
+#          il controller nuovo al suo primo avvio, come fa gia' dopo un
+#          aggiornamento di versione (1.8.27), ma tenendo la cache di build
+#          ancora valida (--tieni-cache). La pulizia guarda di nuovo che non sia
+#          partito un aggiornamento prima di togliere le immagini (#1363).
+VERSION = "1.9.17"
 
 # -- Globals initialised at startup -----------------------------------------
 
@@ -861,7 +866,7 @@ async def lifespan(app: FastAPI):
 
     # Esito dell'eventuale aggiornamento avviato dal controller precedente
     _load_update_status()
-    _startup_ota_housekeeping()
+    just_updated = _startup_ota_housekeeping()
 
     # Check for updates at startup (before starting services)
     if _check_startup_update():
@@ -947,6 +952,12 @@ async def lifespan(app: FastAPI):
     # del firewall le possono togliere) e scadenza dei certificati VPN (#782).
     lan_guard.start()
     vpn_cert_watch.start()
+
+    # Primo avvio dopo un aggiornamento del controller: pulizia del disco
+    # sull'host (Redmine #1363). Lo script aspetta che il guardiano abbia finito.
+    # Se un'altra versione aspetta di essere installata, la pulizia la fa lei.
+    if just_updated and not _update_in_progress:
+        release_manager.launch_cleanup(keep_build_cache=True)
 
     logger.info("ARFEA Controller ready")
     yield
@@ -2631,14 +2642,17 @@ def _build_space_problem() -> str:
     return ota_install.ensure_build_space(paths)
 
 
-def _startup_ota_housekeeping() -> None:
+def _startup_ota_housekeeping() -> bool:
     """All'avvio, prima del controllo aggiornamenti (Redmine #355): conferma
     l'aggiornamento in sospeso verso questa versione, porta nelle riparazioni
     quello che il guardiano ha fatto mentre il controller non c'era, e
-    installa o aggiorna il guardiano sull'host."""
+    installa o aggiorna il guardiano sull'host. True se questo e' il primo avvio
+    dopo un aggiornamento del controller."""
     dest = _install_dir()
+    updated = False
     try:
-        if ota_install.confirm(dest, VERSION):
+        updated = bool(ota_install.confirm(dest, VERSION))
+        if updated:
             logger.info("Aggiornamento alla %s confermato: hash registrato", VERSION)
     except OSError as exc:
         logger.warning("Conferma dell'aggiornamento non riuscita: %s", exc)
@@ -2646,6 +2660,7 @@ def _startup_ota_housekeeping() -> None:
         heal.record(config_manager, "guardiano", f"{msg} (alle {at})")
     ok, msg = ota_install.install_host_guard(dest)
     (logger.info if ok else logger.warning)("Guardiano sull'host: %s", msg)
+    return updated
 
 
 def _repair_install() -> None:

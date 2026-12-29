@@ -850,16 +850,20 @@ class ReleaseManager:
         status = self._complete(latest, target_images, target_code, applied, backup_note,
                                 code_error)
         if pending:
-            self._launch_cleanup()
+            self.launch_cleanup()
         return status
 
-    def _launch_cleanup(self) -> None:
+    def launch_cleanup(self, keep_build_cache: bool = False) -> None:
         """Dopo un aggiornamento restano le immagini vecchie dei servizi aggiornati
         e, se cambia OpenHAB, la copia tar dell'userdata che la sua immagine scrive
         in userdata/backup (300-620 MB): le toglie pulizia-post-migrazione.sh
         --dopo-aggiornamento (Redmine #542), con cache, kernel vecchi e journal.
         Gira sull'host fuori dal container: aspetta lui che OpenHAB sia sano, e un
-        riavvio del controller non la interrompe. Il log: journalctl -u arfea-pulizia."""
+        riavvio del controller non la interrompe. Il log: journalctl -u arfea-pulizia.
+
+        La lancia anche il controller appena aggiornato (Redmine #1363), con
+        ``keep_build_cache``: la cache ancora valida fa durare pochi secondi la
+        build dell'aggiornamento dopo, e se manca spazio la toglie gia' chi la fa."""
         script = os.path.join(self.cfg.config.controller.data_path, CLEANUP_SCRIPT_REL)
         if not os.path.isfile(script):
             logger.warning("Pulizia dopo l'aggiornamento saltata: manca %s", script)
@@ -867,13 +871,18 @@ class ReleaseManager:
         try:
             res = subprocess.run(
                 ["nsenter", "-t", "1", "-m", "--", "systemd-run", f"--unit={CLEANUP_UNIT}",
-                 "--collect", "--quiet", "/bin/bash", script, "--apply", "--dopo-aggiornamento"],
+                 "--collect", "--quiet", "/bin/bash", script, "--apply", "--dopo-aggiornamento",
+                 *(["--tieni-cache"] if keep_build_cache else [])],
                 capture_output=True, text=True, timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("Pulizia dopo l'aggiornamento non avviata: %s", exc)
             return
-        if res.returncode != 0:
+        if res.returncode != 0 and "already" in res.stderr:
+            # Quella di un aggiornamento appena finito aspetta ancora il suo turno:
+            # parte dopo di questo, e toglie anche i suoi avanzi.
+            logger.info("Pulizia del disco gia' in attesa sull'host (journalctl -u %s)", CLEANUP_UNIT)
+        elif res.returncode != 0:
             logger.warning("Pulizia dopo l'aggiornamento non avviata: %s", res.stderr.strip())
         else:
             logger.info("Pulizia del disco avviata sull'host (journalctl -u %s)", CLEANUP_UNIT)
