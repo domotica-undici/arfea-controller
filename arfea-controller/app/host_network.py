@@ -752,6 +752,8 @@ class HostNetworkManager:
             if password:
                 mgmt = "sae" if ("WPA3" in sec and "WPA2" not in sec and "WPA1" not in sec) else "wpa-psk"
                 args += ["wifi-sec.key-mgmt", mgmt, "wifi-sec.psk", password]
+                if mgmt == "wpa-psk" and not wifi_guard.pmf_supported(dev):
+                    args += ["wifi-sec.pmf", "1"]        # 1 = spenta (Redmine #1364)
             _nmcli("connection", "delete", tmp)
             res = _nmcli(*args)
             if res.returncode != 0:

@@ -768,7 +768,14 @@ logger = logging.getLogger(__name__)
 #          aggiornamento di versione (1.8.27), ma tenendo la cache di build
 #          ancora valida (--tieni-cache). La pulizia guarda di nuovo che non sia
 #          partito un aggiornamento prima di togliere le immagini (#1363).
-VERSION = "1.9.17"
+#   1.9.18 Ripristino del wifi di netplan, provato su una chiavetta vera (#1364):
+#          prima di rifare il collegamento la scheda si toglie a NetworkManager
+#          (il profilo dell'access point di emergenza gliela dava, e il servizio
+#          di netplan trovava il posto occupato), si spegne 802.11w se la scheda
+#          non lo sa fare, si controlla che il servizio resti acceso; un servizio
+#          fermo si riavvia dopo 3 minuti invece di 15. arfea-network-nm.sh:
+#          passaggio e ritorno indietro con la stessa cura.
+VERSION = "1.9.18"
 
 # -- Globals initialised at startup -----------------------------------------
 

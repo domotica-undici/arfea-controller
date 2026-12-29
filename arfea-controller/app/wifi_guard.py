@@ -221,6 +221,99 @@ def _nm_connection(dev: str) -> str:
     return res.stdout.strip().replace("--", "") if res.returncode == 0 else ""
 
 
+def _nm_state(dev: str) -> int:
+    """Stato della scheda per NetworkManager (10 = non sua); 0 se NetworkManager non c'e'."""
+    res = _host(["nmcli", "-g", "GENERAL.STATE", "device", "show", dev], timeout=10)
+    m = re.match(r"(\d+)", res.stdout.strip()) if res.returncode == 0 else None
+    return int(m.group(1)) if m else 0
+
+
+_NM_UNMANAGED = 10
+_WPA_BUS = ["busctl", "--auto-start=no", "call", "fi.w1.wpa_supplicant1", "/fi/w1/wpa_supplicant1",
+            "fi.w1.wpa_supplicant1"]
+
+
+def _take_from_nm(dev: str) -> None:
+    """Toglie a NetworkManager una scheda che collega un altro programma. Da Ubuntu
+    23.10 NetworkManager salva i suoi profili in netplan: con quello dell'access
+    point di emergenza netplan scrive per la stessa scheda due regole opposte, e
+    vince «e' di NetworkManager». Quando la scheda riparte (o il suo servizio si
+    ferma un attimo) la prende lui, il servizio trova il posto occupato ed esce, e
+    la centralina resta fuori rete (Redmine #1364). Vale finche' la scheda non
+    riparte: quindi si rifa' ogni volta."""
+    state = _nm_state(dev)
+    if state:
+        if state != _NM_UNMANAGED:
+            logger.info("Wifi %s: la tolgo a NetworkManager, non e' sua", dev)
+        # Anche se adesso non e' sua: una scheda appena ripartita se la prende dopo un attimo
+        _host(["nmcli", "device", "set", dev, "managed", "no"], timeout=20)
+        for _ in range(10):
+            if _nm_state(dev) in (0, _NM_UNMANAGED):
+                break
+            time.sleep(0.5)
+    # Anche quando l'ha lasciata, il suo wpa_supplicant puo' tenerla aperta. Su
+    # D-Bus c'e' solo quello: chi collega la scheda (netplan, wpa_supplicant@) no.
+    m = re.search(r'"(/[^"]+)"', _host([*_WPA_BUS, "GetInterface", "s", dev], timeout=10).stdout)
+    if m:
+        _host([*_WPA_BUS, "RemoveInterface", "o", m.group(1)], timeout=10)
+
+
+def pmf_supported(dev: str) -> bool:
+    """La scheda sa proteggere i pacchetti di servizio (802.11w)? Serve il cifrario
+    CMAC (00-0f-ac:6). Senza, un collegamento che la chiede si aggancia e cade
+    subito: «Failed to configure IGTK to the driver». Nel dubbio: si'."""
+    phy = _read(f"/sys/class/net/{dev}/phy80211/name").strip()
+    out = _host(["iw", "phy", phy, "info"], timeout=10).stdout if phy else ""
+    return "Supported Ciphers" not in out or "(00-0f-ac:6)" in out
+
+
+def _without_pmf(text: str) -> str:
+    """Configurazione di wpa_supplicant senza 802.11w, dove la rete non lo pretende
+    (ieee80211w=2 e le reti solo WPA3 restano com'erano)."""
+    def block(m: re.Match) -> str:
+        net = m.group(0)
+        mgmt = re.search(r"^(\s*key_mgmt=)(.+)$", net, re.M)
+        plain = [w for w in mgmt.group(2).split() if w != "SAE" and not w.endswith("-SHA256")] if mgmt else []
+        if not re.search(r"^\s*ieee80211w=1\s*$", net, re.M) or (mgmt and not plain):
+            return net
+        if mgmt:
+            net = net.replace(mgmt.group(0), mgmt.group(1) + " ".join(plain), 1)
+        return re.sub(r"^(\s*ieee80211w=)1\s*$", r"\g<1>0", net, flags=re.M)
+
+    return re.sub(r"^\s*network=\{.*?^\s*\}", block, text, flags=re.M | re.S)
+
+
+def _fix_netplan_pmf(dev: str) -> None:
+    """netplan chiede 802.11w a tutte le schede. Il file sta in /run: netplan lo
+    riscrive a ogni avvio (e quando NetworkManager gli fa rileggere i profili),
+    quindi si guarda prima di ogni collegamento (Redmine #1364)."""
+    path = f"/run/netplan/wpa-{dev}.conf"
+    old = _read(path)
+    new = _without_pmf(old)
+    if new == old or pmf_supported(dev):
+        return
+    logger.info("Wifi %s: la scheda non sa proteggere i pacchetti di servizio (802.11w), "
+                "mi collego senza", dev)
+    tmp = f"{_ROOT}/run/netplan/.wpa-{dev}.arfea"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(new)
+        os.rename(tmp, _ROOT + path)
+    except OSError as exc:
+        logger.error("Wifi %s: %s non modificato: %s", dev, path, exc)
+
+
+def _link_unit(card: WifiCard) -> str:
+    """Servizio che collega al router una scheda non di NetworkManager."""
+    return f"netplan-wpa-{card.device}.service" if card.manager == "networkd" \
+        else f"wpa_supplicant@{card.device}.service"
+
+
+def _is_active(unit: str) -> bool:
+    return _host(["systemctl", "is-active", "--quiet", unit], timeout=10).returncode == 0
+
+
 # Schede viste in rete per mano di un programma che non sappiamo riconoscere: il
 # mestiere resta anche quando perdono l'indirizzo, finche' il controller gira.
 _seen_external: set[str] = set()
@@ -520,8 +613,11 @@ class WifiGuard:
             return
         if self._step1_at is not None and now - self._step1_at < STEP2_AFTER:
             return                        # sta rientrando: una scansione la rallenterebbe
+        # Col servizio fermo la scheda e' spenta e non puo' vedere nessuna rete:
+        # non e' un guasto suo, si rifa' subito il collegamento
+        stopped = card.manager != "nm" and not _is_active(_link_unit(card))
         # Router spento o fuori portata: la scheda e' sana, non si tocca
-        seen = "visible" if self.state != "no-link" else self.look(card)
+        seen = "visible" if self.state != "no-link" or stopped else self.look(card)
         if seen == "absent":
             self.note = (f"Wifi {card.device}: la rete {self._names(card)} non si vede "
                          f"(router spento o fuori portata?), senza rete da {down} s")
@@ -574,8 +670,17 @@ class WifiGuard:
                          timeout=60).returncode == 0:
                     return
             return
-        unit = f"netplan-wpa-{dev}.service" if card.manager == "networkd" else f"wpa_supplicant@{dev}.service"
-        _host(["systemctl", "restart", unit], timeout=40)
+        unit = _link_unit(card)
+        for _ in range(3):
+            _take_from_nm(dev)
+            if card.manager == "networkd":
+                _fix_netplan_pmf(dev)
+            _host(["systemctl", "restart", unit], timeout=40)
+            time.sleep(3)                 # se il posto e' occupato esce subito, con la partenza gia' riuscita
+            if _is_active(unit):
+                break
+        else:
+            logger.error("Wifi %s: %s non resta acceso (sull'host: journalctl -u %s)", dev, unit, unit)
         # Un indirizzo chiesto da capo; se la scheda non e' di networkd non fa niente
         _host(["networkctl", "reconfigure", dev], timeout=20)
 

@@ -1962,7 +1962,8 @@ perdeva. Su Ubuntu 24.04 lo script di prima falliva sempre, anche col cavo, e co
 `--boot` avrebbe lasciato la centralina senza rete: da Ubuntu 23.10 NetworkManager
 salva i suoi profili in `/etc/netplan/90-NM-*.yaml`, e lo script li cancellava
 insieme agli altri. Su una centralina con Ubuntu 24.04 si usa solo lo script della
-1.9.16 o più nuovo.
+1.9.18 o più nuovo: fino alla 1.9.17 il ritorno indietro (automatico o con
+`--rollback`) lasciava senza rete una centralina collegata solo col wifi (Redmine #1364).
 
 Lo script si ferma prima di cambiare qualcosa se: il router non risponde già
 adesso, systemd-networkd gestisce anche altre schede, la rete wifi usa un accesso
@@ -2044,6 +2045,29 @@ nello storico delle riparazioni (`GET /api/system/repairs`). Sulla centralina:
 ```bash
 docker logs arfea-controller 2>&1 | grep -E "wifi_guard|Riparazione automatica \(rete\)"
 journalctl -u arfea-wifi-reset      # le volte che ha fatto ripartire la scheda USB
+```
+
+**Wifi di netplan: serve il controller 1.9.18 (Redmine #1364).** Con la 1.9.16 e la
+1.9.17 il ripristino poteva lasciare fuori rete la centralina fino al riavvio. Le
+cause erano due, trovate provando su una chiavetta vera:
+
+- **NetworkManager si prendeva la scheda.** Il profilo dell'access point di emergenza
+  (`arfea-ap`) finisce in `/etc/netplan/90-NM-*.yaml`, e per netplan la scheda diventa di
+  NetworkManager. Appena la scheda ripartiva la prendeva lui, e il servizio
+  `netplan-wpa-<scheda>` si fermava con `ctrl_iface exists and seems to be in use`.
+  Ora il controller gliela toglie prima. Lo si vede con `nmcli device`: `unmanaged`.
+- **Una protezione che la chiavetta non sa fare** (802.11w). netplan la chiede a tutte le
+  schede. Le Realtek RTL8821CU col driver del kernel 4.9 si agganciano e cadono subito,
+  con `Failed to configure IGTK to the driver`. Ora il controller guarda se la scheda ha il
+  cifrario che serve (`iw phy`: `CMAC (00-0f-ac:6)`) e, se manca, si collega senza. Cambia
+  solo il file in `/run/netplan`, che si rifà a ogni avvio. Lo stesso vale per le reti
+  scelte dalla Web UI e per `arfea-network-nm.sh`.
+
+Se una centralina così va fuori rete e il controller è più vecchio, si riavvia. Per vedere
+che cosa è successo:
+
+```bash
+sudo journalctl -u 'netplan-wpa-*' -n 50 --no-pager
 ```
 
 **A cosa serve la scheda wifi.** Il controller lo legge dalla configurazione, a ogni

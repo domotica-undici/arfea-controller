@@ -15,6 +15,14 @@ def eq(a,b,m):
 eq(g._wpa_ssid('"casa di prova"'),"casa di prova","ssid"); eq(g._wpa_ssid('"con "virgolette""'),'con "virgolette"',"ssid")
 eq(g._wpa_ssid('P"caff\\xc3\\xa8 \\"x\\" \\\\"'),'caffè "x" \\',"ssid P"); eq(g._wpa_ssid("6361736120"),"casa ","ssid hex")
 eq(g._wpa_networks('ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid="a}b"\n  scan_ssid=1\n  psk="x"\n}\nnetwork={\n  ssid="due"\n}\n'),[{"ssid":"a}b","name":"","hidden":True},{"ssid":"due","name":"","hidden":False}],"reti")
+W='ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid=P"c}a"\n  key_mgmt=%s\n  ieee80211w=%s\n  psk="ieee80211w=1"\n}\n'
+eq(g._without_pmf(W%("WPA-PSK WPA-PSK-SHA256 SAE","1")),W%("WPA-PSK","0"),"802.11w tolto (#1364)")
+for m,w in (("WPA-PSK","0"),("SAE","2"),("SAE","1"),("WPA-PSK-SHA256 SAE","1"),("WPA-PSK WPA-PSK-SHA256","2")): eq(g._without_pmf(W%(m,w)),W%(m,w),f"802.11w resta: {m} {w}")
+eq(g._without_pmf(W%("WPA-EAP WPA-EAP-SHA256","1")+W%("SAE","1")),W%("WPA-EAP","0")+W%("SAE","1"),"802.11w: rete per rete")
+_read,_host=g._read,g._host; g._read=lambda p: "phy0\n"
+def cifrari(t): g._host=lambda c,timeout=0: type("R",(),{"stdout":t}); return g.pmf_supported("wlan0")
+eq((cifrari("Supported Ciphers:\n * CCMP-128 (00-0f-ac:4)\n"),cifrari("Supported Ciphers:\n * CCMP-128 (00-0f-ac:4)\n * CMAC (00-0f-ac:6)\n"),cifrari("")),(False,True,True),"cifrari della scheda")
+g._read,g._host=_read,_host
 files,units,active,types_,ips,oper={},set(),{},{},{},{}
 g._read=lambda p: files.get(p,oper.get(p.split("/")[4],"") if p.endswith("operstate") else ""); g._exists=lambda p: p in files
 g._unit_in_use=lambda u: u in units; g._nm_connection=lambda d: active.get(d,""); g._iw_type=lambda d: types_.get(d,"managed")

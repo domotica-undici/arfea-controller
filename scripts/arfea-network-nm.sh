@@ -380,9 +380,20 @@ create_lan_profile() {
 # che scrive il controller (host_network.py): senza IPv4 il collegamento non e'
 # riuscito e si rifa' (may-fail no), i tentativi non finiscono mai (retries 0),
 # niente risparmio energia, che con le chiavette USB da' problemi.
+# La scheda sa proteggere i pacchetti di servizio (802.11w)? Serve il cifrario CMAC.
+# Senza, un collegamento che la chiede si aggancia e cade subito (Redmine #1364).
+# Nel dubbio: si'.
+pmf_supported() {
+  local phy info
+  phy=$(cat "/sys/class/net/$1/phy80211/name" 2>/dev/null) || return 0
+  info=$(iw phy "$phy" info 2>/dev/null) || return 0
+  [[ "$info" != *"Supported Ciphers"* || "$info" == *"(00-0f-ac:6)"* ]]
+}
+
 create_wifi_profiles() {
   [[ -n "$WIFI_IF" ]] || return 0
-  local ssid kind key hidden name n=0
+  local ssid kind key hidden name n=0 pmf=""
+  pmf_supported "$WIFI_IF" || pmf=1      # 1 = spenta
   delete_wifi_profiles
   ip_args "$WIFI_METHOD" "$WIFI_CID" "$WIFI_ADDRS" "$WIFI_GW"
   while read -r ssid kind key hidden; do
@@ -403,6 +414,7 @@ create_wifi_profiles() {
     )
     [[ -n "$WIFI_DNS" ]] && args+=(ipv4.dns "$WIFI_DNS")
     [[ "$kind" != open ]] && args+=(wifi-sec.key-mgmt "$kind")
+    [[ "$kind" == wpa-psk && -n "$pmf" ]] && args+=(wifi-sec.pmf "$pmf")
     nmcli connection add "${args[@]}" >/dev/null || return 1
     # La password da stdin: sulla riga di comando si vedrebbe con ps.
     if [[ "$kind" != open ]]; then
@@ -470,6 +482,29 @@ release_from_netplan() {
   udevadm settle --timeout=10 2>/dev/null || true
 }
 
+# Il controller, quando ripristina il wifi di netplan, toglie la scheda a
+# NetworkManager (nmcli device set ... managed no), che se lo ricorda anche se
+# riparte, fino al riavvio della centralina: qui la scheda torna sua (Redmine #1364).
+take_for_nm() {
+  local dev
+  for dev in $LAN_IF $WIFI_IF; do
+    [[ "$(nmcli -g GENERAL.STATE device show "$dev" 2>/dev/null)" == 10* ]] || continue
+    nmcli device set "$dev" managed yes >/dev/null 2>&1 || true
+  done
+  sleep 2
+}
+
+# Tornando a netplan: NetworkManager ha lasciato la scheda, ma il suo wpa_supplicant
+# puo' tenerla ancora aperta, e quello di netplan trova il posto occupato ed esce
+# (Redmine #1364). Su D-Bus c'e' solo quello di NetworkManager.
+free_from_nm() {
+  local bus="busctl --auto-start=no call fi.w1.wpa_supplicant1 /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1" path
+  [[ -n "$WIFI_IF" ]] || return 0
+  path=$($bus GetInterface s "$WIFI_IF" 2>/dev/null | cut -d'"' -f2) || true
+  [[ "$path" == /* ]] && $bus RemoveInterface o "$path" >/dev/null 2>&1
+  return 0
+}
+
 leave_networkd() {   # $1 = --now o niente
   systemctl disable $1 systemd-networkd.socket systemd-networkd.service >/dev/null 2>&1 || true
   systemctl disable systemd-networkd-wait-online.service >/dev/null 2>&1 || true
@@ -488,6 +523,7 @@ apply_switch() {
   release_from_netplan
   write_nm_conf false
   nm_reload_conf
+  take_for_nm
   if [[ -n "$LAN_IF" && "$(cat "/sys/class/net/$LAN_IF/carrier" 2>/dev/null)" == 1 ]]; then
     nmcli --wait 45 connection up "$LAN_CON" >/dev/null 2>&1 || true
   fi
@@ -515,6 +551,7 @@ restore_from() {
   cp -a "$bk/netplan/." /etc/netplan/ 2>/dev/null || true
   write_nm_conf true
   nm_reload_conf
+  free_from_nm
   systemctl enable systemd-networkd-wait-online.service >/dev/null 2>&1 || true
   systemctl enable --now systemd-networkd.socket systemd-networkd.service >/dev/null 2>&1 || true
   if [[ -n "$WIFI_IF" && "${WPA_AT:-}" == 1 ]]; then
