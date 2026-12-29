@@ -1741,7 +1741,7 @@ riporta a WARN.
 
 ### 6.5 Z-Wave JS UI (opzionale, porta 8091)
 Dove la chiavetta è del binding Z-Wave di OpenHAB, e zwave-js-ui non c'è, vale il
-[§6.12](#612-z-wave-col-binding-di-openhab).
+[§6.12](#612-z-wave-col-binding-di-openhab). Lì c'è anche come passare da quello a zwave-js-ui.
 
 Nella pagina di onboarding:
 - porta = `/dev/zwave`
@@ -2192,6 +2192,59 @@ La copia dei thing di prima resta in `/var/backups/arfea-chiavetta-zwave/`. Se l
 è definita in un file `.things`, `heal_time=-1` si scrive lì a mano.
 
 ---
+
+**Passare dal binding di OpenHAB a zwave-js-ui** (fatto su un impianto, Redmine #1354).
+La rete Z-Wave sta nella chiavetta, quindi i moduli non si riassociano. Gli item restano
+gli stessi: cambiano solo i collegamenti ai canali. Non sulle Raspberry 3
+([§4.9](#49-raspberry-pi-col-controller)).
+
+1. Backup dal controller. Salvare a parte l'elenco dei collegamenti
+   (`GET /rest/links`): serve per tornare indietro.
+2. Disabilitare in OpenHAB la thing `zwave:serial_zstick`, dare la chiavetta a
+   zwave-js-ui con le stesse chiavi di sicurezza, installare il binding `zwavejs` e
+   aggiungere il suo gateway. Accendere *Configuration channels* sul gateway solo se
+   qualche item usa un parametro del modulo.
+3. Aspettare che zwave-js-ui finisca di interrogare i moduli (*Interview: Complete*). Un
+   modulo a batteria lo fa quando si sveglia. **Il thing si approva dalla inbox solo
+   dopo**: prima nasce senza canali.
+4. Per ogni item aggiungere il collegamento al canale nuovo, confrontare il valore con
+   quello di zwave-js-ui, e solo allora togliere quello vecchio.
+5. Togliere il controllo della chiavetta, che col binding fermo scrive solo errori:
+   `python3 scripts/chiavetta-zwave.py togli --host <alias> --apply`.
+6. A impianto confermato, togliere le vecchie thing `zwave:*`.
+
+Canali che non sono quelli che sembrano:
+
+- **movimento** dei Fibaro Motion Sensor: `notification-home-security-motion-sensor-status`.
+  `binary-sensor-any` c'è, ma resta fermo;
+- **porta o finestra**: `notification-access-control-door-state-simple` è uno Switch. Per
+  un item Contact il collegamento vuole il profilo JS
+  `| input === 'ON' ? 'OPEN' : input === 'OFF' ? 'CLOSED' : null`;
+- **contatori**: i canali `meter-value-<numero>` hanno lo stesso nome a due a due. Quello
+  giusto si riconosce dal valore e dall'unità.
+
+**Un modulo che non finisce mai l'intervista.** Se nel log di zwave-js-ui si ferma sempre
+sullo stesso parametro (`querying parameter #10 value...`, poi `The node did not
+respond`), il file del dispositivo può elencare un parametro che quel modulo non ha.
+Visto sul contatore Qubino ZMNHTD, parametro 10. Si copia il file del dispositivo dalla
+[raccolta di zwave-js](https://github.com/zwave-js/zwave-js/tree/master/packages/config/config/devices),
+alla versione del driver in uso, si toglie quel parametro, lo si mette in
+`/opt/docker_store/zwave-js-ui/config/` e si riavvia zwave-js-ui. Il file personale vince
+su quello di serie, quindi va tolto quando la raccolta viene corretta.
+
+**Contatore Qubino ZMNHTD: due versioni dell'hardware** (Redmine #1357). Quelle vecchie non
+hanno la sicurezza S2 e **non si aggiornano**: lo dice
+[Qubino](https://qubino.freshdesk.com/support/solutions/articles/44002265798-smart-meter-s-smart-plug-and-rgbw-dimmer-ota-update).
+zwave-js-ui propone il firmware 80.1 anche a loro; l'invio arriva al 100%, il modulo non
+conferma mai e dopo 5 minuti la procedura fallisce. Prima di provare si guarda
+l'etichetta: senza codice QR DSK non si aggiorna. Da lontano: fra le classi del nodo deve
+esserci *Security 2* (visto: hardware 1 e firmware 6.7 senza S2, hardware 65 e firmware
+80.1 con S2).
+
+I vecchi si bloccano anche: smettono di mandare misure e, se interrogati, rispondono zero a
+tutto, anche alla tensione, mentre la radio funziona e i kWh continuano a contare dentro.
+Secondo altri utenti tornano togliendo e ridando corrente al contatore, ma il blocco si
+ripete.
 
 ## 7. Interfaccia web e API REST
 
@@ -3248,6 +3301,39 @@ all'hardware:
   = nodo assente). Il primo byte col bit 0x80 acceso vuol dire «sempre in ascolto»: un
   modulo alimentato che zwave-js vede come «a batteria» ha lì la scheda sbagliata, e si
   corregge copiando nel backup quella di un nodo identico prima del restore.
+
+**Errori a intermittenza su tutti gli apparecchi: l'orologio del convertitore**
+(Redmine #1355). La porta si apre, quasi tutte le letture passano, ma nel log arrivano di
+continuo `Last try 3 failed when executing request`, in numero uguale su tutti gli
+slave. Se gli apparecchi sono diversi e gli errori uguali, il sospetto è ciò che hanno
+in comune: il convertitore USB. Su un impianto un CH340 aveva l'orologio lento di circa
+il 3%: a 9600 passavano 7 letture su 10, fra 9660 e 10130 tutte.
+
+OpenHAB accetta solo le velocità standard, quindi si misura e si corregge dall'host, con
+[scripts/modbus-velocita.py](../scripts/modbus-velocita.py). Copiarlo sulla centralina,
+poi:
+
+1. in OpenHAB (Main UI, Things) disabilitare tutti i bridge `modbus:serial` di quella
+   porta: finché la misura gira, quegli apparecchi non si comandano;
+2. misurare. Legge soltanto, con gli indirizzi e i registri che usa già l'impianto:
+   ```bash
+   sudo python3 modbus-velocita.py misura --slave 1,2,3,4 --registri 0:6
+   ```
+3. riabilitare i bridge;
+4. se la misura dice che la velocità è sul bordo, installare il servizio col valore che
+   ha trovato, e ricontare gli errori nel log:
+   ```bash
+   sudo python3 modbus-velocita.py installa --baud 9600 --corretta 9900
+   sudo python3 modbus-velocita.py stato
+   ```
+
+Il servizio `arfea-modbus-velocita` guarda la porta ogni secondo e, quando OpenHAB la
+riapre a 9600, rimette la velocità corretta. Non legge e non scrive dati. Se si ferma si
+torna agli errori di prima, niente di peggio; con un convertitore di un altro modello non
+fa niente. È un rimedio provvisorio: quello definitivo è **cambiare il convertitore**
+(meglio con chip FTDI). Se il nuovo è ancora un CH340, prima si toglie il servizio
+(`sudo python3 modbus-velocita.py togli`), se no sbaglierebbe la velocità di quello buono.
+Il servizio sta sull'host: dopo una reinstallazione della centralina va rimesso.
 
 ### 10.4 Backup
 
