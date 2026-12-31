@@ -13,7 +13,7 @@ import json
 import math
 import datetime
 from system.utils import Utils
-from thermostats.utils import States, THUtils
+from thermostats.utils import COMMAND_DONE, States, THUtils
 
 class Thermostat(HABApp.Rule):
     def __init__(self, thConfig=None, commons=None):
@@ -1093,6 +1093,9 @@ class Thermostat(HABApp.Rule):
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
             log.error(f'{self.name}: comando del programma non riuscito ({command}): {e}')
+
+        #il comando non resta nell'item (Redmine #1371)
+        self.openhab.post_update(event.name, COMMAND_DONE)
 
     #Aggiunge una fascia nei giorni scelti, in ordine di orario (Redmine #1100). Se quel giorno
     #ce n'e' gia' una alla stessa ora, ne cambia la temperatura

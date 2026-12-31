@@ -84,6 +84,11 @@ git -C "$REPO_DIR" archive "$REV" "habapp/$OLD_VER/habapp" | tar -x -C "$W/codic
 OLD_SRC="$W/codice-vecchio/habapp/$OLD_VER/habapp"
 NEW_SRC="$REPO_DIR/$HABAPP_SRC_REL"
 cp -a "$REPO_DIR/skeleton-openhab/conf/." "$W/oh/conf/"
+# Come sugli impianti: senza mapdb le regole lo aspettano 15 minuti (Redmine #1366)
+# e in un caso di 200 secondi non partirebbero mai
+mkdir -p "$W/oh/conf/services" "$W/oh/conf/persistence"
+printf 'persistence = mapdb\n' > "$W/oh/conf/services/addons.cfg"
+printf 'Strategies {\n}\nItems {\n  gPersistence* : strategy = everyChange, restoreOnStartup\n}\n' > "$W/oh/conf/persistence/mapdb.persist"
 printf 'listener 1883\nallow_anonymous true\n' > "$W/mosquitto.conf"
 
 karaf() { echo "$1" | docker exec -i "$OH" /openhab/runtime/bin/client -p habopen 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
@@ -132,6 +137,9 @@ run_case() {
   docker logs "$HB" > "$d/docker.log" 2>&1 || true
   docker stop -t 20 "$HB" >/dev/null; docker rm "$HB" >/dev/null
   [[ -s "$d/log/HABApp.log" ]] || die "caso $label: HABApp non ha scritto il log (vedi $d/docker.log)"
+  # I termostati di prova non hanno tutti il sensore: se nessuno lo dice, le regole
+  # non sono partite, e «nessuna firma nuova» non vorrebbe dire niente
+  grep -q "temperatura mancante" "$d/log/HABApp.log" || die "caso $label: nessun termostato è partito (vedi $d/log/HABApp.log)"
 }
 
 for img in "$OH_IMG" "$OLD_IMG" "$NEW_IMG" "$MQ_IMG"; do
@@ -172,6 +180,9 @@ for i in $(seq 1 24); do
 done
 [[ "$code" == 20[01] ]] || die "il token non scrive (HTTP $code)"
 curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/rest/items/provaToken
+mapdb_su() { curl -s -m 20 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/rest/persistence | grep -q mapdb; }
+for i in $(seq 1 60); do mapdb_su && break; sleep 5; done
+mapdb_su || die "mapdb non installato (serve internet)"
 sleep 60   # regole JS dello skeleton e addon finiscono di partire prima della fotografia
 docker stop "$OH" >/dev/null
 cp -a "$W/oh" "$W/oh.base"

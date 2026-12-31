@@ -1,8 +1,11 @@
 import functools
+import json
 import logging
+import time
 log = logging.getLogger('HABApp')
 
 import HABApp
+from HABApp.openhab.items import GroupItem
 
 
 def _same_value(a, b):
@@ -35,9 +38,82 @@ def skip_own_default(function, default):
     return handler
 
 
+#Il servizio che salva i valori di gPersistence e li ripristina all'avvio di OpenHAB
+SAVED_SERVICE = 'mapdb'
+#Quanto si aspetta che parta, in secondi
+SAVED_WAIT = 900
+
+
+def _is_null(value):
+    return value is None or str(value) in ('NULL', 'UNDEF', '')
+
+
+def _same_kind(value, default):
+    '''Il valore salvato si puo' usare al posto di quel default? Un numero resta un numero e un
+    JSON resta un JSON: chi chiama bindItem converte subito, e un errore li' fermerebbe tutto'''
+    try:
+        if isinstance(default, (int, float)):
+            float(value)
+        elif str(default)[:1] in ('[', '{'):
+            return type(json.loads(str(value))) is type(json.loads(default))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def first_value(openhab, itemName, default):
+    '''
+    Valore da dare a un item ancora vuoto: quello salvato dalla persistenza, se c'e', se no il
+    default. Dopo un aggiornamento di OpenHAB la persistenza puo' partire dopo HABApp, e OpenHAB non
+    ripristina un item che ha gia' un valore: il default scritto qui cancellava i programmi dei
+    termostati e dell'irrigazione (Redmine #1366)
+    '''
+    try:
+        data = openhab.get_persistence_data(itemName, SAVED_SERVICE, None, None).data
+    except Exception as e:
+        log.debug(f'{itemName}: nessun valore salvato ({e!r})')
+        return default
+    saved = data[max(data)] if data else None
+    if _is_null(saved):
+        return default
+    if not _same_kind(saved, default):
+        log.warning(f'{itemName}: valore salvato non utilizzabile ({saved}), uso {default}')
+        return default
+    return saved
+
+
 class Utils(HABApp.Rule):
     def __init__(self):
         super().__init__()
+        self._waitingSavedSince = None
+
+    '''
+    True quando si possono leggere i valori salvati. Chi crea termostati, zone o carichi lo chiede
+    prima e, se e' False, riprova dopo 10 secondi (load_when_ready nelle regole)
+    '''
+    def saved_values_ready(self):
+        try:
+            if SAVED_SERVICE in [service.id for service in self.openhab.get_persistence_services()]:
+                return True
+        except Exception as e:
+            log.debug(f'elenco delle persistenze non letto: {e!r}')
+
+        #nessun item da riempire: HABApp e' ripartito da solo, o l'impianto non ha la persistenza
+        try:
+            if not any(_is_null(item.value) for item in GroupItem.get_item('gPersistence').members):
+                return True
+        except Exception:
+            #il gruppo non c'e': installazione nuova, niente di salvato
+            return True
+
+        now = time.monotonic()
+        if self._waitingSavedSince is None:
+            self._waitingSavedSince = now
+            log.warning(f'aspetto che OpenHAB carichi i valori salvati ({SAVED_SERVICE})')
+        if now - self._waitingSavedSince < SAVED_WAIT:
+            return False
+        log.error(f'{SAVED_SERVICE} non e\' partito in {SAVED_WAIT // 60} minuti: gli item vuoti prendono i valori di fabbrica')
+        return True
 
     '''
     Get openHAB item and binds it to a function triggered on state change
@@ -50,9 +126,9 @@ class Utils(HABApp.Rule):
             myItem = self.openhab.get_item(itemName)
             ret = None
             if (myItem.state == None or myItem.state == 'NULL') and defaultValue != None:
-                ret = defaultValue
-                self.listen_event(itemName, skip_own_default(function, defaultValue), event)
-                self.sendUpdateToItem(itemName, defaultValue)
+                ret = first_value(self.openhab, itemName, defaultValue)
+                self.listen_event(itemName, skip_own_default(function, ret), event)
+                self.sendUpdateToItem(itemName, ret)
             else:
                 self.listen_event(itemName, function, event)
                 ret = myItem.state

@@ -617,14 +617,45 @@ firmano con minisign; le centraline rifiutano un file senza firma valida. Serve
 ./scripts/build-update-tarball.sh        # chiede la passphrase, scrive anche .minisig
 ./scripts/build-habapp-tarball.sh        # solo se cambia il codice HABApp
 ./scripts/publish-ota.sh                 # prova a vuoto: firme controllate con le chiavi delle centraline
+ssh-add ~/.ssh/<chiave-del-server-OTA>   # ha una passphrase sua; il nome è nello Script Hub, vedi sotto
 ./scripts/publish-ota.sh --apply         # firma releases.json se serve, carica file + firme
 ```
+
+Le passphrase sono due: quella della firma (`minisign`) e quella della chiave ssh del
+server. La seconda la tiene in memoria `ssh-add`, fino al riavvio del PC. Il comando
+completo, col nome della chiave, è nello Script Hub alla voce «Pubblicare sul server
+OTA». Se `--apply` si ferma su «Pubblico su …» perché manca la chiave ssh, sul server
+non è cambiato niente: si lancia `ssh-add` e poi di nuovo `--apply`.
 
 **Il pacchetto si costruisce dopo l'ultimo commit** (Redmine #1329). `publish-ota.sh`
 ricostruisce un pacchetto di confronto e si ferma se quello in `ota/` ha file diversi, o
 se nei suoi sorgenti ci sono modifiche non ancora in un commit: elenca i file, e di
 solito basta rilanciare `build-update-tarball.sh`. Prima guardava solo il numero di
 versione, e la 1.9.13 era uscita senza l'ultima correzione.
+
+**Se nella cartella c'è un altro lavoro non finito**, il pacchetto si costruisce e si
+pubblica da una copia pulita del commit, senza toccare quel lavoro (fatto così per la
+1.9.18). I codici HABApp e la firma di `releases.json` non stanno in git, quindi si
+copiano:
+
+```bash
+# sul PC, dalla cartella del repo; al posto di 1.9.18 la versione da pubblicare
+git worktree add --detach ~/.cache/arfea-1.9.18 main
+cp -p ota/habapp-*.tar.xz* ota/releases.json.minisig ~/.cache/arfea-1.9.18/ota/
+cd ~/.cache/arfea-1.9.18
+./scripts/build-update-tarball.sh
+./scripts/publish-ota.sh
+ssh-add ~/.ssh/<chiave-del-server-OTA>
+./scripts/publish-ota.sh --apply
+```
+
+A pubblicazione riuscita si riporta il pacchetto nel repo e si toglie la copia:
+
+```bash
+# sul PC, dalla cartella del repo
+cp -p ~/.cache/arfea-1.9.18/ota/arfea-controller.tar.xz* ~/.cache/arfea-1.9.18/ota/releases.json.minisig ota/
+git worktree remove --force ~/.cache/arfea-1.9.18
+```
 
 Gli script si rifiutano se in `arfea-controller/app/keys/` ci sono chiavi di prova
 (`*-PROVA.pub`). Chiavi, rotazione, revoca e cosa fare se una chiave si perde:
@@ -1338,14 +1369,14 @@ La **VPN** è l'unica strada per la centralina, e non si ferma mai:
 - i repository di altri (il vecchio OpenHAB, Zulu, NodeSource) si spengono, quelli di
   Raspbian passano alla versione nuova (`legacy.raspbian.org` per stretch e buster);
 - prima del riavvio l'openvpn nuovo prova la configurazione in uno spazio di rete
-  isolato, senza collegarsi: opzioni tolte (`ns-cert-type` dalla 2.5), certificati
+  isolato, senza collegarsi: opzioni che la versione nuova non ha più, certificati
   rifiutati dal livello di sicurezza di OpenSSL, cifrari che mancano. Se non la accetta
   lo script prova le correzioni note su una copia; se nemmeno così passa, **non
   riavvia**. Controlla anche che i moduli di rete del kernel che partirà ci siano, che
   `config.txt` e `cmdline.txt` siano quelli di prima e che un NetworkManager arrivato con
   l'aggiornamento non prenda la rete a dhcpcd;
 - **paracadute**: l'openvpn di prima, con le sue librerie, resta in
-  `/opt/arfea-openvpn-<versione>`. Dopo il riavvio un timer (a 4, 8, 15 e 30 minuti)
+  `/var/lib/arfea-openvpn-<versione>`. Dopo il riavvio un timer (a 4, 8, 15 e 30 minuti)
   guarda se il tunnel ha l'indirizzo di prima; se no ferma il nuovo openvpn e fa partire
   quello vecchio con la configurazione di prima. Se ne va da solo a fine fase 2, con la
   VPN nuova su.
@@ -1374,6 +1405,69 @@ repository Debian armhf (quello per Raspbian si è fermato alla 28). Il controll
 non esistono per la centralina ([§4.4](#44-aggiornare-le-versioni-software-dallapp-non-tecnico)):
 gli aggiornamenti di OpenHAB lì si fermano. Per OpenHAB 5 e per le release certificate
 serve il sistema a 64 bit.
+
+### 4.10 Aggiornare Ubuntu sulla centralina
+
+Ubuntu passa da 20.04 a 22.04 e da 22.04 a 24.04 con `scripts/avanza-ubuntu.sh` (Redmine
+#1365), **mai con `do-release-upgrade` lanciato a mano**: alla centralina si arriva in SSH
+solo dalla VPN, e se dopo il riavvio la VPN, la rete o SSH non tornano bisogna andare sul
+posto. Ci si ferma a 24.04. Armbian e Raspberry non sono previsti (per le Raspberry:
+[§4.9](#49-raspberry-pi-col-controller)).
+
+Prima: un backup (`scripts/backup-centralina.sh`), e per i primi impianti qualcuno vicino alla
+centralina. Dal PC si copia lo script, poi si lavora sulla centralina:
+
+```bash
+scp scripts/avanza-ubuntu.sh <utente>@<IP_CENTRALINA>:/tmp/
+ssh -t <utente>@<IP_CENTRALINA> 'sudo bash /tmp/avanza-ubuntu.sh'             # prova a vuoto
+ssh -t <utente>@<IP_CENTRALINA> 'sudo bash /tmp/avanza-ubuntu.sh --avanza'    # un passo, poi riavvia
+ssh -t <utente>@<IP_CENTRALINA> 'sudo bash /root/arfea-avanzamento/avanza-ubuntu.sh --stato'
+ssh -t <utente>@<IP_CENTRALINA> 'sudo bash /root/arfea-avanzamento/avanza-ubuntu.sh --conferma'
+```
+
+Il lavoro gira nell'unità `arfea-avanzamento`: se cade la connessione va avanti. Il log è
+`/root/arfea-avanzamento/avanzamento.log`.
+
+1. **Controlli.** Lo script non parte se mancano 3000 MB su `/`, se la VPN non è accesa
+   (`--senza-vpn` dove non c'è), se la centralina esce dal wifi, se è in corso un backup o un
+   aggiornamento del controller, o se ci sono servizi fuori da Docker che cambierebbero
+   versione, come mosquitto, MariaDB o PHP (`--anche-nativi` per andare avanti).
+2. **Aggiornamenti della versione di adesso.** Se chiedono un riavvio lo script riavvia e si
+   ferma: si rilancia lo stesso comando. È anche la prova che la centralina torna da sola.
+3. **Il passo.** Apt non ferma VPN, rete, firewall e Docker: OpenHAB lavora fino al riavvio.
+   Una sentinella ogni 5 secondi rimette i file di `/etc/openvpn`, la VPN, SSH e la rete se
+   spariscono. I repository di altri (Docker) restano spenti. `pigz`, che arriva con Docker, è
+   messo da parte: quello di 22.04 non va con la `zlib` di 24.04 e bloccherebbe la creazione
+   dell'initrd («zlib version less than 1.2.3»).
+4. **Controlli prima del riavvio**: l'openvpn nuovo accetta la configurazione, SSH fa entrare
+   una connessione nuova con le regole di prima, rete, nomi, firewall, kernel. Se uno non
+   passa **non riavvia** e dice cosa sistemare; poi `--riprendi`. Lo stesso comando finisce un
+   aggiornamento interrotto dalla corrente.
+5. **`--conferma`**, quando è tutto a posto: toglie il soccorso e le copie delle chiavi della
+   VPN, e riaccende i repository spenti per la versione nuova.
+
+**Il soccorso** si arma prima di toccare qualcosa e guarda la centralina dopo ogni avvio, a 3
+minuti e poi ogni 5, fino a `--conferma`:
+
+| Se manca | Cosa fa |
+|---|---|
+| la rete | rimette a mano indirizzo e gateway di prima, sulla scheda con lo stesso MAC |
+| SSH | lo fa ripartire, se serve con la configurazione di prima |
+| la VPN (dopo 7 minuti) | fa partire l'openvpn di prima, copiato in `/var/lib/arfea-soccorso` con le sue librerie e la sua configurazione; se il nome del server non si risolve usa l'IP |
+
+Dopo un riavvio andato male si aspettano quindi **10 minuti** prima di muoversi. Se `--stato`
+dice che qualcosa gira col soccorso, si sistema quello che manca prima di riavviare di nuovo.
+Il soccorso non ripara un kernel che non parte, una scheda rotta o un cavo staccato.
+
+**ODROID-C4 col kernel 4.9:** da 22.04 Docker parte solo coi cgroup v1. Lo script aggiunge
+`systemd.unified_cgroup_hierarchy=0` in `/media/boot/boot.ini` prima del riavvio (l'originale
+resta in `/root/arfea-avanzamento/prima`), e non riavvia se è cambiato altro in `/media/boot`.
+
+Provato su macchine virtuali amd64 con riavvii veri, entrando in SSH solo dalla VPN: 20.04 →
+22.04 → 24.04 con NetworkManager e con netplan; corrente staccata coi pacchetti a metà;
+configurazione che l'openvpn nuovo rifiuta; rete, SSH, `arfea.conf` e risoluzione dei nomi rotti
+tutti insieme prima del riavvio (rientrata dopo 8 minuti). **Su una ODROID vera non è ancora
+provato**: kernel 4.9 e `boot.ini` erano finti.
 
 ---
 
@@ -1677,6 +1771,16 @@ I file sono `widgets/widget_termostato.yaml` (un termostato) e
 
 Serve la termoregolazione di HABApp, che crea gli item. Una modifica ai due file va
 riportata anche in `skeleton-openhab/userdata/jsondb/uicomponents_ui_widget.json`.
+`python3 scripts/controlla-widget.py` cerca gli errori che OpenHAB non segnala, e lo lancia
+anche l'hook pre-commit.
+
+**«Aggiungi schedule» non si apre** (OpenHAB 5.3.0, Redmine #1367). Il widget installato prima
+del 30/12/2026 ha `accordionItem: false` in quella riga: fino alla 5.2.5 la Main UI lo ignorava,
+dalla 5.3.0 lo rispetta. Si corregge in *Impostazioni → Strumenti per sviluppatori → Widget →
+widget_termostato*, mettendo `accordionItem: true` sopra `title: Aggiungi schedule`, poi *Salva*,
+oppure incollando il widget nuovo. Nei widget più vecchi, in *Orario di inizio* si legge
+«TypeError: can't access property...»: si toglie la riga `defaultValue: =loop.timeSlots['start']`.
+Chi ha la pagina aperta la ricarica.
 
 **Motore e codice.** L'immagine HABApp (il motore) e il codice ARFEA hanno versioni
 diverse e si aggiornano anche separati. Il codice deve girare **sul motore di prima e
@@ -1686,7 +1790,7 @@ qualcuno applichi la release. Il codice 26.10.0 (release 2026.10.02) gira su HAB
 25.12.0 e 26.10.1, e così il 26.10.2 e il 26.10.3; il 26.10.3 anche sulla 26.11.0
 (release 2026.12.05, Redmine #1149), il 26.10.4 sulla 26.11.0 e sulla 26.12.0 (release
 2026.12.06, Redmine #1160), e anche sulla 26.12.1 con OpenHAB 5.3.0 (release
-2026.12.07, Redmine #1327). Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
+2026.12.07, Redmine #1327), il 26.10.5 su 25.12.0 e 26.12.1. Dalla 26.x HABApp vuole Python 3.12 (l'immagine ha il 3.13),
 `Rule.get_items()` non è più statico, `MqttPublishOptions(...)` diventa
 `self.mqtt.publish_options(...)`, `HABApp.Parameter`/`DictParameter` passano a
 `HABApp.parameters.*`, e Point, HSB e RGB non si confrontano più con le tuple
@@ -1731,6 +1835,41 @@ inizializzazione: un traceback nel log, valore comunque giusto. Dal 26.10.4 quel
 evento si salta (`skip_own_default` in `lib/system/utils.py`), e LSTAT e fancoil
 Viessmann con il display o i bit di stato ancora senza valore non toccano il
 dispositivo, senza errore (Redmine #1155).
+
+**I valori salvati vengono prima di quelli di fabbrica** (codice 26.10.5, Redmine #1366).
+Al primo avvio di una versione nuova di OpenHAB gli addon si reinstallano, e mapdb, che
+ripristina i valori degli item di `gPersistence`, può partire dopo HABApp. HABApp trovava gli
+item vuoti e ci scriveva i valori di fabbrica; OpenHAB non ripristina un item che ha già un
+valore. Il 28/12/2026, col passaggio a OpenHAB 5.3.0, su più impianti sono tornati vuoti i
+programmi dei termostati, e di fabbrica i limiti di temperatura, i programmi dell'irrigazione,
+`maxPower` (3 kW), l'antigelo (6 °C). Dal 26.10.5 termostati, zone e carichi aspettano mapdb, al
+massimo 15 minuti, e su un item vuoto mettono il valore salvato; quello di fabbrica solo se non
+ce n'è uno. Nel log si legge «aspetto che OpenHAB carichi i valori salvati». Un impianto senza
+mapdb aspetta i 15 minuti a ogni riavvio di OpenHAB: mapdb va installato sempre.
+
+Su un impianto già colpito i valori di prima di solito ci sono ancora:
+
+1. nella persistenza, finché nessuno cambia quell'item (sostituire indirizzo e nome):
+   `curl 'http://<centralina>:8080/rest/persistence/items/<termostato>_wSchedule?serviceId=mapdb'`;
+2. nel backup che il controller ha fatto prima dell'aggiornamento. **Prima di un altro backup o
+   aggiornamento se ne mette da parte una copia**: la centralina tiene solo l'ultimo.
+
+Si rimettono scrivendo lo stato dell'item, senza riavvii: HABApp li usa entro un minuto.
+`curl -X PUT -H 'Content-Type: text/plain' --data '<valore>' 'http://<centralina>:8080/rest/items/<termostato>_wSchedule/state'`
+
+**Manuale a tempo con HABApp dalla 26.11** (Redmine #1368). Fino al codice 26.10.4 un
+termostato in manuale a tempo non regolava più fino alla scadenza: `job.remaining()` di HABApp
+va in errore (`'whenever.TimeDelta' object has no attribute 'py_timedelta'`, una volta al minuto
+in `HABApp.log`). Il codice 26.10.5 calcola il tempo rimasto senza quella funzione. Dove c'è
+ancora il codice vecchio si usa il manuale senza durata.
+
+**Il comando del widget si esegue una volta sola** (codice 26.10.5, Redmine #1371). «Aggiungi» e
+«Cancella» scrivono un comando nell'item `thermoSetupTemp`. Fino al 26.10.4 il comando restava lì:
+dove mapdb salva tutti gli item, e non solo `gPersistence`, tornava dopo un riavvio di OpenHAB e
+HABApp lo rieseguiva. Due programmi svuotati dal passaggio alla 5.3.0 sono rimasti così con la sola
+ultima fascia aggiunta. Ora, eseguito il comando, nell'item si legge `fatto`.
+
+`./scripts/prova-habapp-salvati.sh` rifà i tre casi in locale.
 
 **Log.** `logging.yml` è deployato solo se manca, con livello **WARN**. Se lo
 alzi a DEBUG per diagnosticare un impianto, un riavvio del container non te lo
@@ -2695,7 +2834,7 @@ dal PC:
   su `deb.debian.org`: apt dà 404) e stretch si segnalano e si saltano. Lo stesso per
   Raspbian, che non ha un archivio di sicurezza separato. Ubuntu 20.04 è fuori dal
   supporto standard: le correzioni arrivano solo con Ubuntu Pro (ESM). Va aggiornato
-  il sistema.
+  il sistema ([§4.10](#410-aggiornare-ubuntu-sulla-centralina)).
 
 La prova a vuoto mostra per ogni host:
 - il sistema e fino a quando è supportato;

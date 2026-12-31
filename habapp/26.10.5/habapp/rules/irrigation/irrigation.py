@@ -22,7 +22,16 @@ class Irrigation(HABApp.Rule):
         self._callbacks = []
                 
         self.utils = Utils()
+        self.run.soon(self.load_when_ready)
 
+    #Prima i valori salvati, poi le zone: il programma tornava quello di fabbrica (Redmine #1366)
+    def load_when_ready(self):
+        if self.utils.saved_values_ready():
+            self.load_configuration()
+        else:
+            self.run.once(10, self.load_when_ready)
+
+    def load_configuration(self):
 #Groups and items
         itemName="gIrrigation_pumps"
         #aggregatore globale: non e' un equipment fisico e non sta in una Location,

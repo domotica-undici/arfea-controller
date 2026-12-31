@@ -13,7 +13,7 @@ from system.utils import Utils
 
 from thermostats.thermo_thermostat import Thermostat
 from thermostats.thermo_commons import ThermoCommons
-from thermostats.utils import States
+from thermostats.utils import COMMAND_DONE, States
 from datetime import timedelta
 
 class ThermoPlant(HABApp.Rule):
@@ -25,9 +25,17 @@ class ThermoPlant(HABApp.Rule):
 
         self.states = States()
         self.utils = Utils()
-        self.commons = ThermoCommons()
 
-        self.run.soon(self.load_configuration)
+        self.run.soon(self.load_when_ready)
+
+    #Prima i valori salvati, poi i termostati: su un item ancora vuoto si scrive il valore di
+    #fabbrica, e i programmi del cliente sparivano (Redmine #1366)
+    def load_when_ready(self):
+        if self.utils.saved_values_ready():
+            self.commons = ThermoCommons()
+            self.load_configuration()
+        else:
+            self.run.once(10, self.load_when_ready)
 
     '''
     Appends thermostat to my plant
@@ -37,6 +45,8 @@ class ThermoPlant(HABApp.Rule):
         itemName = "thermoSetupTemp"
         if not self.openhab.item_exists(itemName):
             self.openhab.create_item("String", itemName, label='')
+        #un comando rimasto da prima non si riesegue (Redmine #1371)
+        self.openhab.post_update(itemName, COMMAND_DONE)
 
 #Load configuration from yaml file
         cfg = HABApp.parameters.DictParameter('thermo')

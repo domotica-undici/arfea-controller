@@ -27,7 +27,14 @@ class Loads(HABApp.Rule):
         self._pendingLoad = None
         self._shutOffTimer = 'loads_shutOff'
 
-        self.run.soon(self.load_configuration)
+        self.run.soon(self.load_when_ready)
+
+    #Prima i valori salvati, poi i carichi: maxPower tornava a 3 kW (Redmine #1366)
+    def load_when_ready(self):
+        if self.utils.saved_values_ready():
+            self.load_configuration()
+        else:
+            self.run.once(10, self.load_when_ready)
 
     def load_configuration(self):
         self.tools = self.get_rule('Tools') #load with this syntax otherwise timers won't works

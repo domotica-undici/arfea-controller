@@ -2,7 +2,11 @@ import logging
 log = logging.getLogger('HABApp')
 
 import HABApp
-from system.utils import create_group, skip_own_default
+from system.utils import create_group, first_value, skip_own_default
+
+#In thermoSetupTemp al posto del comando gia' eseguito. Il comando non deve restare: dove la
+#persistenza salva anche quell'item OpenHAB lo rimette, e verrebbe eseguito di nuovo (Redmine #1371)
+COMMAND_DONE = 'fatto'
 
 class States(HABApp.Rule):
     def __init__(self):
@@ -72,10 +76,12 @@ class THUtils(HABApp.Rule):
         if (myItem.state == None or myItem.state == 'NULL') and defaultValue != None:
             ret = defaultValue
             if self.openhab.item_exists(itemName):
-                # l'evento del default si salta: arriva prima che chi chiama
+                # prima il valore salvato, poi il default (Redmine #1366)
+                ret = first_value(self.openhab, itemName, defaultValue)
+                # l'evento di questa scrittura si salta: arriva prima che chi chiama
                 # abbia assegnato il valore (Redmine #1155)
-                self.listen_event(itemName, skip_own_default(function, defaultValue), event)
-                self.sendUpdateToItem(itemName, defaultValue)
+                self.listen_event(itemName, skip_own_default(function, ret), event)
+                self.sendUpdateToItem(itemName, ret)
             else:
                 self.listen_event(itemName, function, event)
         else:

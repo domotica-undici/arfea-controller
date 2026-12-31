@@ -775,7 +775,14 @@ logger = logging.getLogger(__name__)
 #          non lo sa fare, si controlla che il servizio resti acceso; un servizio
 #          fermo si riavvia dopo 3 minuti invece di 15. arfea-network-nm.sh:
 #          passaggio e ritorno indietro con la stessa cura.
-VERSION = "1.9.18"
+#   1.9.19 A bordo il codice HABApp 26.10.5: prima di scrivere un valore di fabbrica
+#          chiede a OpenHAB quello salvato, e le regole aspettano che mapdb sia
+#          partito. Al primo avvio della 5.3.0 HABApp arrivava prima e cancellava
+#          programmi e limiti dei termostati (#1366). Il manuale a tempo non ferma
+#          piu' il termostato con HABApp dalla 26.11 (#1368). L'ultima fascia data
+#          dal widget non si riesegue piu' da sola (#1371). Nelle installazioni
+#          nuove il widget del termostato apre «Aggiungi schedule» (#1367).
+VERSION = "1.9.19"
 
 # -- Globals initialised at startup -----------------------------------------
 
