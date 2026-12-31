@@ -595,6 +595,18 @@ cd /opt/docker_store/arfea-controller && docker compose logs -f --tail 50 arfea-
    (`HABApp/config/models/`) e le conversioni dei formati vecchi
    (`HABApp/config/loader.py` e i validator dei modelli). Una conversione tolta ferma
    HABApp dove il file vecchio c'è ancora (2026.10.02, Redmine #828).
+   Mosquitto, Node-RED e zwave-js-ui si provano **sugli stessi dati**: si parte con
+   l'immagine vecchia, si crea qualcosa, si ferma e si riparte con la nuova sulle stesse
+   cartelle (2026.12.09, Redmine #1376). Cosa guardare:
+   - Mosquitto: un messaggio *retained* scritto prima c'è ancora; si entra con una
+     password sha512 (`mosquitto_passwd -H sha512`) e con una nuova, e non con una
+     sbagliata;
+   - zwave-js-ui: la chiavetta finta sta nell'immagine
+     (`node_modules/zwave-js/bin/mock-server.cjs -c <file dei moduli> -i 0.0.0.0`, e
+     `"port": "tcp://<container>:5555"` in `settings.json`). Un comando da MQTT e uno dal
+     websocket 3000 cambiano il valore, e i topic sono quelli di prima;
+   - Node-RED: un flusso coi tipi di nodo e i pacchetti che usano gli impianti
+     (`package.json` e `flows.json`, letti senza modificarli), contro un OpenHAB vero.
 3. Se servono fix, scrivi gli script in `migrations/<versione>/pre.sh` (e/o
    `post.sh`) — contratto in [migrations/README.md](../migrations/README.md).
    **Rigenera e ripubblica il tarball** del controller (le migrazioni viaggiano lì).
@@ -1988,6 +2000,15 @@ nel raggio radio legge e falsifica i messaggi.
 
 ### 6.7 Node-RED (opzionale, porta 1880)
 Flussi low-code. Attivabile da UI/widget.
+
+Dalla release 2026.12.09 (Node-RED 5.0.12, Redmine #1376):
+
+- le modifiche ai flussi e il collegamento dell'editor si accettano solo dalla pagina di
+  Node-RED stesso, aperta con lo stesso indirizzo. Con `http://<centralina>:1880` non
+  cambia niente. Un proxy davanti a Node-RED deve passare `Host` o `X-Forwarded-Host`,
+  se no l'editor si apre ma resta scollegato e il salvataggio dà 403;
+- `flows.json` diventa leggibile solo dal suo proprietario (utente 1000, permessi 0600):
+  sull'host si legge con `sudo`.
 
 ### 6.8 OTBR / Thread + Matter (opzionale)
 OpenThread Border Router. Richiede la configurazione IPv6/udev fatta dallo script

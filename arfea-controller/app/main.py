@@ -782,7 +782,10 @@ logger = logging.getLogger(__name__)
 #          piu' il termostato con HABApp dalla 26.11 (#1368). L'ultima fascia data
 #          dal widget non si riesegue piu' da sola (#1371). Nelle installazioni
 #          nuove il widget del termostato apre «Aggiungi schedule» (#1367).
-VERSION = "1.9.19"
+#   1.9.20 Template delle installazioni nuove: mosquitto 2.1.4-alpine, node-red
+#          5.0.12-24-minimal e zwave-js-ui 11.29.0, come la release 2026.12.09.
+#          Mosquitto e Node-RED correggono falle di sicurezza (#1376).
+VERSION = "1.9.20"
 
 # -- Globals initialised at startup -----------------------------------------
 

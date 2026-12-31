@@ -158,7 +158,7 @@ services:
   mosquitto:
     enabled: false
     core: false
-    image: "eclipse-mosquitto:2.1.2-alpine"
+    image: "eclipse-mosquitto:2.1.4-alpine"
     container_name: mosquitto
     restart_policy: unless-stopped
     ports:
@@ -198,7 +198,7 @@ services:
   zwave-js-ui:
     enabled: false
     core: false
-    image: "zwavejs/zwave-js-ui:11.27.3"
+    image: "zwavejs/zwave-js-ui:11.29.0"
     container_name: zwave-js-ui
     restart_policy: unless-stopped
     ports:
@@ -230,7 +230,7 @@ services:
   node-red:
     enabled: false
     core: false
-    image: "nodered/node-red:5.0.7-24-minimal"
+    image: "nodered/node-red:5.0.12-24-minimal"
     container_name: node-red
     restart_policy: unless-stopped
     ports:
